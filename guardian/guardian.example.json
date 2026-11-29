@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "profiles": [
+    {
+      "name": "IB_GATEWAY",
+      "executable": "C:\\Jts\\ibgateway\\1050\\ibgateway.exe",
+      "enabled": false,
+      "auto_start": true,
+      "auto_recover": true,
+      "initial_intent": "RUN"
+    },
+    {
+      "name": "TWS",
+      "executable": null,
+      "enabled": false,
+      "auto_start": false,
+      "auto_recover": false,
+      "initial_intent": "STOP"
+    },
+    {
+      "name": "LGE",
+      "executable": "D:\\LGE\\LGE.exe",
+      "enabled": false,
+      "auto_start": true,
+      "auto_recover": true,
+      "initial_intent": "STOP"
+    }
+  ]
+}

@@ -113,7 +113,10 @@ class AlgorithmWorkspaceController:
     ) -> WorkspaceMarketEvent | None:
         """Poll one changed Live Read-only event for the selected WSP."""
         runtime = self.ensure_workspace_runtime(workspace_uid)
-        if runtime.risk_account_snapshot is None:
+        if (
+            not getattr(runtime, "_market_data_only", False)
+            and runtime.risk_account_snapshot is None
+        ):
             self.sync_workspace_risk_account_snapshot(workspace_uid)
         return runtime.advance_broker_market()
 
@@ -412,6 +415,26 @@ class AlgorithmWorkspaceController:
             confirmed_flat=True,
         )
 
+    def begin_workspace_market_data_only_start(
+        self,
+        workspace_uid: str,
+    ) -> WorkspaceRuntime:
+        """Запустити окремий read-only DEMO feed без алгоритму."""
+        runtime = self.ensure_workspace_runtime(workspace_uid)
+        runtime.begin_market_data_only_start()
+        return runtime
+
+    def complete_workspace_market_data_only_start(
+        self,
+        workspace_uid: str,
+    ) -> WorkspaceRuntime:
+        """Завершити тільки явний Market Data Only startup без risk sync."""
+        runtime = self.ensure_workspace_runtime(workspace_uid)
+        if not getattr(runtime, "_market_data_only", False):
+            raise WorkspaceRuntimeError("Market Data Only start was not requested")
+        runtime.complete_start()
+        return runtime
+
     def begin_workspace_runtime_start(
         self,
         workspace_uid: str,
@@ -443,6 +466,8 @@ class AlgorithmWorkspaceController:
             if runtime.context.data_mode != WORKSPACE_DATA_MODE_BROKER:
                 continue
             if runtime.context.broker != broker_name:
+                continue
+            if getattr(runtime, "_market_data_only", False):
                 continue
             results[workspace_uid] = self.sync_workspace_risk_account_snapshot(
                 workspace_uid

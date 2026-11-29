@@ -107,11 +107,11 @@ from core.algorithm_workspace_controller import (
     AlgorithmWorkspaceController,
     WorkspaceLayoutLockedError,
 )
-from core.algorithm_workspace_history_download_dialog import (
-    AlgorithmWorkspaceHistoryDownloadDialog,
-)
 from core.algorithm_workspace_historical_summary_dialog import (
     AlgorithmWorkspaceHistoricalSummaryDialog,
+)
+from core.algorithm_workspace_history_download_dialog import (
+    AlgorithmWorkspaceHistoryDownloadDialog,
 )
 from core.algorithm_workspace_parameters_dialog import (
     AlgorithmWorkspaceParametersDialog,
@@ -180,8 +180,8 @@ from core.workspace_signal import WorkspaceSignalRecord
 from core.workspace_signal_presentation import (
     build_workspace_signal_journal_text,
     build_workspace_signal_presentation,
-    workspace_signal_i18n_entries,
     workspace_signal_alligator_regime_text,
+    workspace_signal_i18n_entries,
     workspace_signal_profile_revision_text,
     workspace_signal_reason_code_text,
     workspace_signal_timeframe_mode_text,
@@ -786,6 +786,7 @@ class AlgorithmWorkspaceWindow(QFrame):
 
     rename_requested = Signal(str)
     start_requested = Signal(str)
+    market_data_only_requested = Signal(str)
     stop_requested = Signal(str)
     parameters_requested = Signal(str)
     replay_settings_requested = Signal(str)
@@ -816,6 +817,7 @@ class AlgorithmWorkspaceWindow(QFrame):
         self._has_started_once = workspace.has_started_once
         self._layout_locked = False
         self._runtime_state = workspace.runtime_state
+        self._market_data_only_active = False
         self._startup_phase = WORKSPACE_STARTUP_PHASE_IDLE
         self._safety_hold_active = False
         self._safety_hold_message = ""
@@ -850,6 +852,11 @@ class AlgorithmWorkspaceWindow(QFrame):
         self.lbl_name = self.ui.lblName
         self.lbl_state = self.ui.lblState
         self.btn_start_stop = self.ui.btnStartStop
+        self.btn_market_data_only = QPushButton(self)
+        self.btn_market_data_only.setObjectName("btnMarketDataOnly")
+        self.btn_market_data_only.setMinimumWidth(112)
+        self.ui.gridLayoutHeader.addWidget(self.btn_market_data_only, 0, 6)
+        self._sync_market_data_only_button_geometry()
         self.btn_history_download = self.ui.btnHistoryDownload
         self.btn_replay_settings = self.ui.btnReplaySettings
         self.btn_parameters = self.ui.btnParameters
@@ -902,6 +909,7 @@ class AlgorithmWorkspaceWindow(QFrame):
             lambda: self.parameters_requested.emit(self.workspace_uid)
         )
         self.btn_start_stop.clicked.connect(self._on_start_stop_clicked)
+        self.btn_market_data_only.clicked.connect(self._on_market_data_only_clicked)
         self.ui.btnReplayPause.clicked.connect(self._on_replay_pause_clicked)
         self.ui.btnReplayStep.clicked.connect(self._on_replay_step_clicked)
         self.btn_replay_tick.clicked.connect(self._on_replay_tick_clicked)
@@ -3456,6 +3464,11 @@ class AlgorithmWorkspaceWindow(QFrame):
         self._runtime_state = runtime_state
         self._refresh_runtime_ui()
 
+    def set_market_data_only_active(self, active: bool) -> None:
+        """Показувати read-only режим окремо від запущеного алгоритму."""
+        self._market_data_only_active = bool(active)
+        self._refresh_runtime_ui()
+
     def set_runtime_status(
         self,
         runtime_state: str,
@@ -3705,6 +3718,19 @@ class AlgorithmWorkspaceWindow(QFrame):
             not self._layout_locked and not self._has_started_once
         )
 
+    def _sync_market_data_only_button_geometry(self) -> None:
+        """Узгодити висоту й ширину кнопки ринкових даних зі штатним START."""
+        reference = self.btn_start_stop
+        button = self.btn_market_data_only
+        button.setSizePolicy(reference.sizePolicy())
+        button.setStyleSheet("padding: 0px 10px;")
+        button.setFixedHeight(reference.maximumHeight())
+        text = str(button.text() or "").strip()
+        text_width = button.fontMetrics().horizontalAdvance(text) if text else 0
+        content_width = text_width + 24
+        button.setMinimumWidth(max(112, reference.minimumWidth(), content_width))
+        button.updateGeometry()
+
     def _refresh_runtime_ui(self) -> None:
         self.setProperty("runtimeState", self._runtime_state)
         self.setProperty("safetyHold", self._safety_hold_active)
@@ -3729,6 +3755,14 @@ class AlgorithmWorkspaceWindow(QFrame):
                 self._startup_phase,
                 WORKSPACE_STARTUP_PHASE_LABELS,
             )
+        if (
+            self._market_data_only_active
+            and self._runtime_state == WORKSPACE_STATE_RUNNING
+        ):
+            state_text = self._tr(
+                "AlgorithmWorkspaceWindow.marketDataOnlyStatus",
+                "РИНКОВІ ДАНІ",
+            )
         self.lbl_state.setText(state_text)
         self.lbl_state.setToolTip(
             self._execution_safety_hold_tooltip() if self._safety_hold_active else ""
@@ -3752,6 +3786,28 @@ class AlgorithmWorkspaceWindow(QFrame):
         self.btn_start_stop.setEnabled(not is_transition)
         self.btn_start_stop.style().unpolish(self.btn_start_stop)
         self.btn_start_stop.style().polish(self.btn_start_stop)
+
+        data_only_available = self._market_data_only_available()
+        self.btn_market_data_only.setVisible(data_only_available)
+        self.btn_market_data_only.setEnabled(
+            data_only_available
+            and self._runtime_state
+            in {
+                WORKSPACE_STATE_STOPPED,
+                WORKSPACE_STATE_RESTORED,
+            }
+        )
+        self.btn_market_data_only.setText(
+            self._tr("AlgorithmWorkspaceWindow.btnMarketDataOnly", "Ринкові дані")
+        )
+        self.btn_market_data_only.setToolTip(
+            self._tr(
+                "AlgorithmWorkspaceWindow.marketDataOnlyHint",
+                "Лише ринкові дані cTrader DEMO:"
+                " без RailAlgorithm, сигналів та ордерів.",
+            )
+        )
+        self._sync_market_data_only_button_geometry()
 
         modes_enabled = (
             self._runtime_state not in ACTIVE_RUNTIME_STATES
@@ -3858,6 +3914,24 @@ class AlgorithmWorkspaceWindow(QFrame):
             )
         finally:
             self.ui.cmbReplaySpeed.blockSignals(False)
+
+    def _market_data_only_available(self) -> bool:
+        """Показати окремий запуск тільки для cTrader DEMO BROKER."""
+        return (
+            self._data_mode == WORKSPACE_DATA_MODE_BROKER
+            and str(self._broker or "").upper() == "CTRADER"
+            and str(self._account_mode or "").upper() == "DEMO"
+            and bool(str(self._account_id or "").strip())
+        )
+
+    def _on_market_data_only_clicked(self) -> None:
+        """Вимагати окремий data-only start, не викликаючи звичайний START."""
+        if not self._market_data_only_available() or self._runtime_state not in {
+            WORKSPACE_STATE_STOPPED,
+            WORKSPACE_STATE_RESTORED,
+        }:
+            return
+        self.market_data_only_requested.emit(self.workspace_uid)
 
     def _on_start_stop_clicked(self) -> None:
         if self._runtime_state in {
@@ -4663,9 +4737,7 @@ class AlgorithmWorkspaceArea(QWidget):
         """Оновити attached broker WSP risk snapshots без broker refresh."""
         if self._shutdown_complete:
             return {}
-        return self.controller.sync_attached_broker_risk_account_snapshots(
-            broker
-        )
+        return self.controller.sync_attached_broker_risk_account_snapshots(broker)
 
     def current_workspace_uid(self) -> str | None:
         """Return the active MDI workspace UID."""
@@ -4881,6 +4953,7 @@ class AlgorithmWorkspaceArea(QWidget):
 
         window.rename_requested.connect(self._on_rename_requested)
         window.start_requested.connect(self._on_start_requested)
+        window.market_data_only_requested.connect(self._on_market_data_only_requested)
         window.stop_requested.connect(self._on_stop_requested)
         window.history_download_requested.connect(self._on_history_download_requested)
         window.replay_settings_requested.connect(self._on_replay_settings_requested)
@@ -5007,6 +5080,40 @@ class AlgorithmWorkspaceArea(QWidget):
         try:
             self.controller.complete_workspace_runtime_start(workspace_uid)
         except (WorkspaceReplayError, WorkspaceRuntimeError, ValueError) as exc:
+            self._show_runtime_error(workspace_uid, exc)
+            return
+        self._sync_workspace_runtime(workspace_uid)
+
+    def _on_market_data_only_requested(self, workspace_uid: str) -> None:
+        """Явна GUI-дія: тільки cTrader DEMO read-only без алгоритму."""
+        if workspace_uid not in self._windows:
+            return
+        workspace = self.controller.repository.load_workspace(workspace_uid)
+        if (
+            workspace.data_mode != WORKSPACE_DATA_MODE_BROKER
+            or str(workspace.broker).upper() != "CTRADER"
+            or str(workspace.account_mode).upper() != "DEMO"
+            or not str(workspace.account_id or "").strip()
+        ):
+            return
+
+        self._historical_summary_shown.discard(workspace_uid)
+        try:
+            self.controller.begin_workspace_market_data_only_start(workspace_uid)
+            self._sync_workspace_runtime(workspace_uid)
+        except (WorkspaceRuntimeError, ValueError) as exc:
+            self._show_runtime_error(workspace_uid, exc)
+            return
+        QTimer.singleShot(
+            0,
+            lambda uid=workspace_uid: self._complete_market_data_only_start(uid),
+        )
+
+    def _complete_market_data_only_start(self, workspace_uid: str) -> None:
+        """Завершити data-only запуск через Controller без risk/execution."""
+        try:
+            self.controller.complete_workspace_market_data_only_start(workspace_uid)
+        except (WorkspaceRuntimeError, ValueError) as exc:
             self._show_runtime_error(workspace_uid, exc)
             return
         self._sync_workspace_runtime(workspace_uid)
@@ -5353,6 +5460,9 @@ class AlgorithmWorkspaceArea(QWidget):
 
         context = runtime.context
         tick_available = False
+        window.set_market_data_only_active(
+            bool(getattr(runtime, "_market_data_only", False))
+        )
         window.set_runtime_status(
             context.runtime_state,
             context.startup_phase,

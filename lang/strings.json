@@ -108,5 +108,13 @@
   "AlgorithmWorkspaceParametersDialog.panelJournal": {
     "en": "Journal",
     "uk": "Журнал"
+  },
+  "AlgorithmWorkspaceWindow.btnMarketDataOnly": {
+    "en": "Ринкові дані",
+    "uk": "Ринкові дані"
+  },
+  "AlgorithmWorkspaceWindow.marketDataOnlyHint": {
+    "en": "Лише ринкові дані cTrader DEMO: без RailAlgorithm, сигналів та ордерів.",
+    "uk": "Лише ринкові дані cTrader DEMO: без RailAlgorithm, сигналів та ордерів."
   }
 }
