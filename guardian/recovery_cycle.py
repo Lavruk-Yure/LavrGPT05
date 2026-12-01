@@ -1,0 +1,192 @@
+"""G05-20A: TEST_ONLY координація recovery; без нативного виконавця."""
+
+from dataclasses import dataclass
+from typing import Protocol
+
+from guardian.auth_fence import AuthFence
+from guardian.auth_state_machine import AuthMachine, AuthState, Observation
+from guardian.guardian_config import Intent, executable_key
+from guardian.guardian_core import Guardian, State
+from guardian.guardian_credentials import CredentialStore
+from guardian.process_identity import IdentityGuard
+from guardian.process_monitor import matching_processes
+
+PROFILE = "IB_GATEWAY"
+
+
+class RecoveryAdapter(Protocol):
+    """Інтерфейс адаптера відновлення Gateway."""
+
+    def bind(self, pid: int) -> IdentityGuard:
+        """Прив'язати ідентифікатор процесу."""
+        ...
+
+    def launched_here(self, guard: IdentityGuard) -> bool:
+        """Перевірити належність запуску цьому Guardian."""
+        ...
+
+    def observe(self, guard: IdentityGuard) -> Observation:
+        """Визначити поточний стан Gateway."""
+        ...
+
+    def submit(self, guard: IdentityGuard, store: CredentialStore) -> bool:
+        """Виконати дозволену спробу авторизації."""
+        ...
+
+
+@dataclass(frozen=True)
+class CycleResult:
+    process: State | None
+    auth: AuthState
+    submitted: bool = False
+
+
+class RecoveryCycle:
+    """Серіалізований цикл одного профілю; лише для модельних тестів.
+
+    Невизначений вхід блокує також наступний автоматичний запуск.
+    Немає native CLI, worker, зупинення процесів чи збереження секретів.
+    """
+
+    def __init__(
+        self,
+        core: Guardian,
+        adapter: RecoveryAdapter,
+        store: CredentialStore,
+        *,
+        auth_timeout: float = 90,
+        fence: AuthFence | None = None,
+    ) -> None:
+        if set(core.profiles) != {PROFILE}:
+            raise ValueError("SINGLE_GATEWAY_PROFILE_REQUIRED")
+        self.core = core
+        self.adapter = adapter
+        self.store = store
+        self.auth_timeout = auth_timeout
+        self.fence = fence
+        self.machine = AuthMachine(auth_timeout=auth_timeout)
+        self.guard: IdentityGuard | None = None
+        self._retired = set()
+        self._pending = False
+        self._blocked = False
+
+    def _verify(self, guard: IdentityGuard) -> None:
+        target = guard.verify()
+        profile = self.core.profiles[PROFILE]
+        if profile.executable is None:
+            raise RuntimeError("PROFILE_PATH_REQUIRED")
+        local, foreign = matching_processes(
+            self.core.backend.snapshot(),
+            profile.executable,
+            self.core.session_id,
+        )
+        if foreign or len(local) != 1 or local[0].pid != target.pid:
+            raise RuntimeError("TARGET_CHANGED")
+        if (
+            target.session_id != self.core.session_id
+            or guard.profile != PROFILE
+            or executable_key(target.executable) != executable_key(profile.executable)
+        ):
+            raise RuntimeError("TARGET_CHANGED")
+        guard.verify()
+
+    def _retire(self) -> None:
+        if self.guard is not None:
+            self._retired.add(self.guard.target)
+        self.guard = None
+        self.machine = AuthMachine(auth_timeout=self.auth_timeout)
+
+    def _operator(self, process: State | None = None) -> CycleResult:
+        self._blocked = True
+        return CycleResult(process, AuthState.OPERATOR_REQUIRED)
+
+    def tick(self, *, authorize_submission: bool = False) -> CycleResult:
+        if type(authorize_submission) is not bool:
+            raise ValueError("INVALID_AUTH_PERMISSION")
+        profile = self.core.profiles[PROFILE]
+        if not profile.enabled or self.core.intents[PROFILE] == Intent.STOP:
+            if self._pending:
+                self._blocked = True
+            return CycleResult(None, AuthState.STOP)
+        if self._blocked:
+            return CycleResult(None, AuthState.OPERATOR_REQUIRED)
+        try:
+            # Без fence збережено лише попередній модельний режим G05-20A.
+            if self.fence is not None and self.fence.pending() != self._pending:
+                return self._operator()
+            # Не дозволити core.tick запустити новий процес після
+            # невизначеної авторизації попереднього процесу.
+            if self._pending:
+                if self.guard is None:
+                    return self._operator()
+                self._verify(self.guard)
+                # Під час входу core не отримує можливості запустити EXE.
+                process = State.RUNNING
+            else:
+                process = self.core.tick()[PROFILE]
+            if process in (State.UNKNOWN, State.CONFLICT):
+                if self._pending:
+                    return self._operator(process)
+                auth = (
+                    AuthState.BLOCKED
+                    if process == State.CONFLICT
+                    else AuthState.UNKNOWN
+                )
+                return CycleResult(process, auth)
+            if process != State.RUNNING:
+                if self._pending:
+                    return self._operator(process)
+                self._retire()
+                return CycleResult(process, AuthState.STARTING)
+            pid = self.core.runtime[PROFILE].pid
+            if pid is None:
+                return self._operator(process)
+            if self.guard is None:
+                self.guard = self.adapter.bind(pid)
+                if self.guard.target in self._retired:
+                    return self._operator(process)
+            guard = self.guard
+            if guard.target.pid != pid:
+                return self._operator(process)
+            self._verify(guard)
+            observation = self.adapter.observe(guard)
+            self._verify(guard)
+            if self.core.intents[PROFILE] != Intent.RUN:
+                if self._pending:
+                    self._blocked = True
+                return CycleResult(process, AuthState.STOP)
+            allowed = authorize_submission and self.adapter.launched_here(guard)
+            decision = self.machine.step(
+                observation,
+                now=self.core.clock(),
+                run=True,
+                credentials_present=self.store.has_credentials(PROFILE),
+                authorize_submission=allowed,
+            )
+            if decision.state in (AuthState.OPERATOR_REQUIRED, AuthState.BLOCKED):
+                return self._operator(process)
+            if decision.state == AuthState.READY:
+                if self._pending and self.fence is not None:
+                    self.fence.resolve_ready()
+                self._pending = False
+            if not decision.submit_once:
+                return CycleResult(process, decision.state)
+            self._pending = True
+            self._verify(guard)
+            if self.core.intents[PROFILE] != Intent.RUN:
+                return self._operator(process)
+            if self.fence is not None:
+                self.fence.arm()
+            self._verify(guard)
+            if self.core.intents[PROFILE] != Intent.RUN:
+                return self._operator(process)
+            reported = self.adapter.submit(guard, self.store)
+            self._verify(guard)
+            self.machine.report_submission(reported=reported, now=self.core.clock())
+            if not reported:
+                return self._operator(process)
+            return CycleResult(process, decision.state, submitted=True)
+            # noinspection PyBroadException
+        except Exception:  # noqa
+            # Ніколи не виводити довільні повідомлення адаптера чи секрети.
+            return self._operator()
