@@ -1,4 +1,4 @@
-"""G05-20A: TEST_ONLY координація recovery; без нативного виконавця."""
+"""Координація recovery одного брокерського профілю."""
 
 from dataclasses import dataclass
 from typing import Protocol
@@ -15,7 +15,7 @@ PROFILE = "IB_GATEWAY"
 
 
 class RecoveryAdapter(Protocol):
-    """Інтерфейс адаптера відновлення Gateway."""
+    """Інтерфейс адаптера відновлення одного профілю."""
 
     def bind(self, pid: int) -> IdentityGuard:
         """Прив'язати ідентифікатор процесу."""
@@ -26,7 +26,7 @@ class RecoveryAdapter(Protocol):
         ...
 
     def observe(self, guard: IdentityGuard) -> Observation:
-        """Визначити поточний стан Gateway."""
+        """Визначити поточний стан брокерського застосунку."""
         ...
 
     def submit(self, guard: IdentityGuard, store: CredentialStore) -> bool:
@@ -42,7 +42,7 @@ class CycleResult:
 
 
 class RecoveryCycle:
-    """Серіалізований цикл одного профілю; лише для модельних тестів.
+    """Серіалізований цикл одного брокерського профілю.
 
     Невизначений вхід блокує також наступний автоматичний запуск.
     Немає native CLI, worker, зупинення процесів чи збереження секретів.
@@ -56,9 +56,19 @@ class RecoveryCycle:
         *,
         auth_timeout: float = 90,
         fence: AuthFence | None = None,
+        profile: str = PROFILE,
     ) -> None:
-        if set(core.profiles) != {PROFILE}:
-            raise ValueError("SINGLE_GATEWAY_PROFILE_REQUIRED")
+        if profile not in (PROFILE, "TWS"):
+            raise ValueError("UNSUPPORTED_RECOVERY_PROFILE")
+        if set(core.profiles) != {profile}:
+            if profile == PROFILE:
+                raise ValueError("SINGLE_GATEWAY_PROFILE_REQUIRED")
+            raise ValueError("SINGLE_TWS_PROFILE_REQUIRED")
+        if core.profiles[profile].name != profile:
+            raise ValueError("RECOVERY_PROFILE_MISMATCH")
+        if profile == "TWS" and fence is None:
+            raise ValueError("TWS_FENCE_REQUIRED")
+        self.profile = profile
         self.core = core
         self.adapter = adapter
         self.store = store
@@ -72,7 +82,7 @@ class RecoveryCycle:
 
     def _verify(self, guard: IdentityGuard) -> None:
         target = guard.verify()
-        profile = self.core.profiles[PROFILE]
+        profile = self.core.profiles[self.profile]
         if profile.executable is None:
             raise RuntimeError("PROFILE_PATH_REQUIRED")
         local, foreign = matching_processes(
@@ -84,7 +94,7 @@ class RecoveryCycle:
             raise RuntimeError("TARGET_CHANGED")
         if (
             target.session_id != self.core.session_id
-            or guard.profile != PROFILE
+            or guard.profile != self.profile
             or executable_key(target.executable) != executable_key(profile.executable)
         ):
             raise RuntimeError("TARGET_CHANGED")
@@ -103,8 +113,8 @@ class RecoveryCycle:
     def tick(self, *, authorize_submission: bool = False) -> CycleResult:
         if type(authorize_submission) is not bool:
             raise ValueError("INVALID_AUTH_PERMISSION")
-        profile = self.core.profiles[PROFILE]
-        if not profile.enabled or self.core.intents[PROFILE] == Intent.STOP:
+        profile = self.core.profiles[self.profile]
+        if not profile.enabled or self.core.intents[self.profile] == Intent.STOP:
             if self._pending:
                 self._blocked = True
             return CycleResult(None, AuthState.STOP)
@@ -123,7 +133,7 @@ class RecoveryCycle:
                 # Під час входу core не отримує можливості запустити EXE.
                 process = State.RUNNING
             else:
-                process = self.core.tick()[PROFILE]
+                process = self.core.tick()[self.profile]
             if process in (State.UNKNOWN, State.CONFLICT):
                 if self._pending:
                     return self._operator(process)
@@ -138,7 +148,7 @@ class RecoveryCycle:
                     return self._operator(process)
                 self._retire()
                 return CycleResult(process, AuthState.STARTING)
-            pid = self.core.runtime[PROFILE].pid
+            pid = self.core.runtime[self.profile].pid
             if pid is None:
                 return self._operator(process)
             if self.guard is None:
@@ -151,7 +161,7 @@ class RecoveryCycle:
             self._verify(guard)
             observation = self.adapter.observe(guard)
             self._verify(guard)
-            if self.core.intents[PROFILE] != Intent.RUN:
+            if self.core.intents[self.profile] != Intent.RUN:
                 if self._pending:
                     self._blocked = True
                 return CycleResult(process, AuthState.STOP)
@@ -160,7 +170,7 @@ class RecoveryCycle:
                 observation,
                 now=self.core.clock(),
                 run=True,
-                credentials_present=self.store.has_credentials(PROFILE),
+                credentials_present=self.store.has_credentials(self.profile),
                 authorize_submission=allowed,
             )
             if decision.state in (AuthState.OPERATOR_REQUIRED, AuthState.BLOCKED):
@@ -173,12 +183,12 @@ class RecoveryCycle:
                 return CycleResult(process, decision.state)
             self._pending = True
             self._verify(guard)
-            if self.core.intents[PROFILE] != Intent.RUN:
+            if self.core.intents[self.profile] != Intent.RUN:
                 return self._operator(process)
             if self.fence is not None:
                 self.fence.arm()
             self._verify(guard)
-            if self.core.intents[PROFILE] != Intent.RUN:
+            if self.core.intents[self.profile] != Intent.RUN:
                 return self._operator(process)
             reported = self.adapter.submit(guard, self.store)
             self._verify(guard)

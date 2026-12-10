@@ -3,7 +3,7 @@
 import unittest
 from types import SimpleNamespace
 
-from guardian.tests.g06_30b10_native_test_only import (
+from guardian.tws_ready_probe import (
     authenticated,
     primary_status,
     probe,

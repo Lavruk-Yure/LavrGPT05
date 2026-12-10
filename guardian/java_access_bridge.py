@@ -18,7 +18,8 @@ from guardian.windows_backend import WindowsBackend
 I32 = c.c_int32
 JOBJECT = c.c_int64
 WCHAR = c.c_uint16
-DLL_SHA256 = "89796fc380935c82058b48b5d67eaa8f4218234eb89ca063546a94f837cc49d8"
+GATEWAY_DLL_SHA256 = "89796fc380935c82058b48b5d67eaa8f4218234eb89ca063546a94f837cc49d8"
+TWS_DLL_SHA256 = "e8095e75de0fcd53eacc55c302b37f391cd43522eb5f8876e038d72a8caf5ed5"
 CONTROLS = {
     "IB API": "toggle button",
     "FIX CTCI": "toggle button",
@@ -38,6 +39,7 @@ ERROR_CODES = frozenset(
         "CHILD_UNAVAILABLE",
         "ROOT_UNAVAILABLE",
         "JAB_DLL_HASH_MISMATCH",
+        "JAB_PROFILE_UNKNOWN",
         "JAB_QUIT",
         "JAB_ROOT_TIMEOUT",
         "CONTEXT_INFO_FAILED",
@@ -176,14 +178,24 @@ def discover(
             api.release(vm, retained_ref)
 
 
+def expected_dll_hash(profile):
+    """Дозволений SHA256 визначається конкретним профілем, не шляхом DLL."""
+    if profile == "IB_GATEWAY":
+        return GATEWAY_DLL_SHA256
+    if profile == "TWS":
+        return TWS_DLL_SHA256
+    raise RuntimeError("JAB_PROFILE_UNKNOWN")
+
+
 class NativeJAB:
     """Only metadata exports are bound; no text retrieval or mutation methods."""
 
-    def __init__(self, dll):
+    def __init__(self, dll, *, profile="IB_GATEWAY"):
+        expected_hash = expected_dll_hash(profile)
         if os.name != "nt" or c.sizeof(c.c_void_p) != 8:
             raise OSError("Windows x64 required")
         dll = Path(dll).resolve(strict=True)
-        if hashlib.sha256(dll.read_bytes()).hexdigest() != DLL_SHA256:
+        if hashlib.sha256(dll.read_bytes()).hexdigest() != expected_hash:
             raise RuntimeError("JAB_DLL_HASH_MISMATCH")
         self._lib = c.CDLL(str(dll), winmode=0x1100)
         self._user = c.WinDLL("user32", use_last_error=True)

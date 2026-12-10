@@ -27,8 +27,8 @@ TEST_VALUES = {"Username": "GuardianTest", "Password": "GuardianTestOnly123"}
 class SmokeJAB(NativeJAB):
     """Тільки синтетичні значення або очищення; без дій кнопок."""
 
-    def __init__(self, dll):
-        super().__init__(dll)
+    def __init__(self, dll, *, profile="IB_GATEWAY"):
+        super().__init__(dll, profile=profile)
         self._set_text = _bind(
             self._lib, "setTextContents", I32, I32, JOBJECT, c.c_wchar_p
         )

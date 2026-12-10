@@ -15,7 +15,6 @@ from guardian.tests.test_g06_27 import GATEWAY, PATH, rechecked_mock_attempt
 from guardian.tws_form import Control
 from guardian.windows_backend import WindowsBackend
 
-TWS_DLL_SHA256 = "e8095e75de0fcd53eacc55c302b37f391cd43522eb5f8876e038d72a8caf5ed5"
 REQUIRED = frozenset({"editable", "enabled", "focusable", "showing", "visible"})
 BUTTON_ROLES = frozenset({"toggle button", "push button", "check box"})
 
@@ -72,13 +71,10 @@ def run():
     backend = WindowsBackend([PATH, GATEWAY])
     target = jab.select_target(backend, PATH)
     guard = IdentityGuard(WindowsIdentityAPI(), "TWS", PATH, target.pid)
-    # Заміна дозволеного хешу лише на час цього діагностичного процесу.
-    previous_hash = jab.DLL_SHA256
-    try:
-        jab.DLL_SHA256 = TWS_DLL_SHA256
-        api = jab.NativeJAB(Path(PATH).parent / "jre/bin/windowsaccessbridge-64.dll")
-    finally:
-        jab.DLL_SHA256 = previous_hash
+    api = jab.NativeJAB(
+        Path(PATH).parent / "jre/bin/windowsaccessbridge-64.dll",
+        profile="TWS",
+    )
 
     reads = []
     actions = 0

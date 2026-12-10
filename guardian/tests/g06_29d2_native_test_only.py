@@ -16,7 +16,7 @@ from guardian.LGE_Guardian import DEFAULT_LGE
 from guardian.native_recovery import verify_target
 from guardian.process_identity import IdentityGuard, WindowsIdentityAPI
 from guardian.tests.g06_28_native_test_only import (
-    GATEWAY, PATH, TWS_DLL_SHA256, read_form,
+    GATEWAY, PATH, read_form,
 )
 from guardian.tests.g06_29b_native_test_only import smoke
 from guardian.tests.g06_29d_transfer_test_only import transfer_fixture
@@ -30,7 +30,7 @@ class TransferSmokeJAB(SmokeJAB):
     """Нативний запис через перевірений синтетичний RAM_ONLY transfer."""
 
     def __init__(self, dll, store, fence, verify):
-        super().__init__(dll)
+        super().__init__(dll, profile="TWS")
         self.store = store
         self.fence = fence
         self.verify = verify
@@ -71,15 +71,10 @@ def run():
             if any(user) or any(password) or not store.has_credentials(PROFILE):
                 raise RuntimeError('RAM_FIXTURE_CONTRACT_FAILED')
             print('RAM_ONLY_FIXTURES_LOADED=True; SOURCE_BUFFERS_WIPED=True')
-            previous_hash = jab.DLL_SHA256
-            try:
-                jab.DLL_SHA256 = TWS_DLL_SHA256
-                api = TransferSmokeJAB(
-                    Path(PATH).parent / 'jre/bin/windowsaccessbridge-64.dll',
-                    store, fence, verify,
-                )
-            finally:
-                jab.DLL_SHA256 = previous_hash
+            api = TransferSmokeJAB(
+                Path(PATH).parent / 'jre/bin/windowsaccessbridge-64.dll',
+                store, fence, verify,
+            )
 
             def observe(hwnd):
                 verify()

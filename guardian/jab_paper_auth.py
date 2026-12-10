@@ -59,8 +59,8 @@ class ActionsToDo(c.Structure):
 
 
 class PaperJAB(NativeJAB):
-    def __init__(self, dll):
-        super().__init__(dll)
+    def __init__(self, dll, *, profile="IB_GATEWAY"):
+        super().__init__(dll, profile=profile)
         self._set_text = _bind(
             self._lib, "setTextContents", I32, I32, JOBJECT, c.c_wchar_p
         )

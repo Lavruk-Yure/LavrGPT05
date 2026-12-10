@@ -19,7 +19,6 @@ from guardian.tests.g06_28_native_test_only import (
     GATEWAY,
     PATH,
     REQUIRED,
-    TWS_DLL_SHA256,
     decode_metadata,
 )
 from guardian.tws_form import FORM_CANDIDATE, Control, check_form
@@ -174,12 +173,10 @@ def run():
             raise RuntimeError("WINDOW_CONTEXT_CHANGED")
         verify_target(backend, guard, PATH)
 
-    previous_hash = jab.DLL_SHA256
-    try:
-        jab.DLL_SHA256 = TWS_DLL_SHA256
-        api = SmokeJAB(Path(PATH).parent / "jre/bin/windowsaccessbridge-64.dll")
-    finally:
-        jab.DLL_SHA256 = previous_hash
+    api = SmokeJAB(
+        Path(PATH).parent / "jre/bin/windowsaccessbridge-64.dll",
+        profile="TWS",
+    )
     print("G06-29B TEST_ONLY; SYNTHETIC_ONLY; NO_SUBMIT", flush=True)
     print(f"PID={target.pid}; SESSION={target.session_id}", flush=True)
     smoke(api, windows[0], verify)
