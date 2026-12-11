@@ -20,6 +20,7 @@ class AuthFence:
         self._connection: sqlite3.Connection | None = None
         self._stack: ExitStack | None = None
         self._armed_here = False
+        self._submission_claimed = False
 
     def _connect(self) -> sqlite3.Connection:
         uri = self.path.as_uri() + "?mode=rw"
@@ -62,6 +63,7 @@ class AuthFence:
                 self._connection = None
                 raise
             self._armed_here = False
+            self._submission_claimed = False
             self._stack = stack.pop_all()
         return self
 
@@ -70,6 +72,7 @@ class AuthFence:
         self._stack = None
         self._connection = None
         self._armed_here = False
+        self._submission_claimed = False
         if stack is not None:
             stack.close()
 
@@ -100,6 +103,12 @@ class AuthFence:
                 raise RuntimeError("FENCE_TRANSITION_FAILED")
         self._armed_here = True
 
+    def claim_submission(self) -> None:
+        """Один dispatch для PENDING, встановленого поточним власником."""
+        if not self._armed_here or self._submission_claimed or not self.pending():
+            raise RuntimeError("FENCE_SUBMISSION_NOT_OWNED")
+        self._submission_claimed = True
+
     def resolve_ready(self) -> None:
         """Викликати тільки після READY тієї ж спроби в поточному циклі."""
         connection = self._db()
@@ -112,3 +121,4 @@ class AuthFence:
             if cursor.rowcount != 1:
                 raise RuntimeError("FENCE_TRANSITION_FAILED")
         self._armed_here = False
+        self._submission_claimed = False

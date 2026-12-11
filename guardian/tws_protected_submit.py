@@ -19,13 +19,34 @@ class ProtectedSubmit:
         self.consumed = False
 
     def begin(self, permitted):
-        if (self.started or self.consumed or permitted is not True
-                or self.fence.pending()):
+        if (
+            self.started
+            or self.consumed
+            or permitted is not True
+            or self.fence.pending()
+        ):
             return False
         self.started = True
         self.fence.arm()
         if not self.fence.pending():
-            raise RuntimeError('FENCE_PENDING_REQUIRED')
+            raise RuntimeError("FENCE_PENDING_REQUIRED")
+        return True
+
+    def begin_prearmed(self, permitted):
+        """Лише worker після одноразового dispatch власником AuthFence.
+
+        Не встановлює і не знімає PENDING. Дозвіл на dispatch перевіряє
+        батьківський адаптер; worker перевіряє ідентичність і readonly fence.
+        """
+        if (
+            self.started
+            or self.consumed
+            or permitted is not True
+            or not self.fence.pending()
+        ):
+            return False
+        self.fence.claim_submission()
+        self.started = True
         return True
 
     def confirm_input(self, success):
@@ -49,10 +70,17 @@ class ProtectedSubmit:
             controls, fields, ref, actions = observe()
             if check_form(controls, fields) != FORM_CANDIDATE:
                 return None
-            buttons = [c for c in controls if c.name == 'Paper Log In'
-                       and c.role == 'push button']
-            if (len(buttons) != 1 or 'enabled' not in buttons[0].states
-                    or ref is None or actions != ('click',)):
+            buttons = [
+                c
+                for c in controls
+                if c.name == "Paper Log In" and c.role == "push button"
+            ]
+            if (
+                len(buttons) != 1
+                or "enabled" not in buttons[0].states
+                or ref is None
+                or actions != ("click",)
+            ):
                 return None
             verify()
             return controls, fields, ref, actions
@@ -65,4 +93,3 @@ class ProtectedSubmit:
             return False
         # Викликач повторно перевіряє нативний ref перед дією.
         return click(first[2]) is True
-

@@ -3,7 +3,7 @@
 G01: конфігурація не містить облікових даних та не активує реальні процеси.
 """
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 import json
 import ntpath
@@ -92,6 +92,69 @@ def load_profiles(path: Path) -> dict[str, Profile]:
     if not result:
         raise ValueError("No profiles configured")
     return result
+
+
+PROFILE_NAMES = ('IB_GATEWAY', 'TWS', 'LGE')
+
+
+def validate_executable_paths(paths: dict[str, str | None]) -> None:
+    """Перевіряє локальні Windows EXE-шляхи та відсутність дублікатів."""
+    if set(paths) != set(PROFILE_NAMES):
+        raise ValueError('Expected IB_GATEWAY, TWS and LGE profiles')
+    keys = set()
+    for value in paths.values():
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            raise ValueError('Expected a Windows executable path')
+        drive, tail = ntpath.splitdrive(value)
+        if not drive or not tail.startswith(('\\', '/')):
+            raise ValueError('Expected an absolute Windows executable path')
+        if ntpath.splitext(value)[1].casefold() != '.exe':
+            raise ValueError('Expected an EXE file path')
+        key = executable_key(value)
+        if key in keys:
+            raise ValueError('Duplicate executable path')
+        keys.add(key)
+
+
+def windows_path(path: str) -> str:
+    """Уніфікує роздільники Windows без зміни регістру або компонентів."""
+    return path.replace('/', '\\')
+
+
+def save_executable_paths(path: Path, paths: dict[str, str | None]) -> None:
+    """Атомарно зберігає шляхи, не змінюючи політик наявних профілів."""
+    validate_executable_paths(paths)
+    paths = {name: windows_path(value) if value is not None else None
+             for name, value in paths.items()}
+    if path.exists():
+        profiles = load_profiles(path)
+        if set(profiles) != set(PROFILE_NAMES):
+            raise ValueError('Unexpected profiles in configuration')
+        profiles = {
+            name: replace(profiles[name], executable=paths[name])
+            for name in PROFILE_NAMES
+        }
+    else:
+        # Перший запис шляхів не є дозволом на автоматичний запуск.
+        profiles = {name: Profile(name, paths[name]) for name in PROFILE_NAMES}
+    data = {
+        'schema_version': 1,
+        'profiles': [asdict(profile) for profile in profiles.values()],
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.write('\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
 
 
 class IntentStore:
