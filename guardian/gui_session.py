@@ -1,7 +1,7 @@
 """G07-03/04: локальні наміри та RAM_ONLY, без керування процесами."""
 
 from guardian.guardian_config import Intent, PROFILE_NAMES
-from guardian.guardian_credentials import CredentialStore
+from guardian.guardian_credentials import CredentialStore, LgePasswordStore
 from guardian.worker_ipc import MAX_FIELD
 
 
@@ -13,6 +13,7 @@ class GuiSession:
 
     def __init__(self):
         self.store = CredentialStore()
+        self.lge_password = LgePasswordStore()
         self.intents: dict[str, Intent] = dict.fromkeys(PROFILE_NAMES, Intent.STOP)
 
     def put(self, profile, username, password):
@@ -33,6 +34,20 @@ class GuiSession:
                 if isinstance(value, bytearray):
                     value[:] = b'\x00' * len(value)
 
+    def put_lge_password(self, password):
+        try:
+            if self.intents['LGE'] != Intent.STOP:
+                raise ValueError('CREDENTIAL_EDIT_BLOCKED')
+            self.lge_password.put(password)
+        finally:
+            if isinstance(password, bytearray):
+                password[:] = b'\x00' * len(password)
+
+    def has_credentials(self, profile):
+        if profile == 'LGE':
+            return self.lge_password.has_password()
+        return self.store.has_credentials(profile)
+
     def request_run(self, profile, paths):
         if profile not in self.intents or not paths.get(profile):
             raise ValueError('PROFILE_PATH_REQUIRED')
@@ -42,8 +57,11 @@ class GuiSession:
             if any(self.intents[name] == Intent.RUN for name in BROKERS
                    if name != profile):
                 raise ValueError('OTHER_BROKER_RUN')
-        elif not any(self.intents[name] == Intent.RUN for name in BROKERS):
-            raise ValueError('BROKER_RUN_REQUIRED')
+        else:
+            if not any(self.intents[name] == Intent.RUN for name in BROKERS):
+                raise ValueError('BROKER_RUN_REQUIRED')
+            if not self.lge_password.has_password():
+                raise ValueError('LGE_PASSWORD_REQUIRED')
         self.intents[profile] = Intent.RUN
 
     def stop(self, profile):
@@ -54,7 +72,10 @@ class GuiSession:
         if profile in BROKERS:
             if was_running:
                 self.intents['LGE'] = Intent.STOP
+                self.lge_password.clear()
             self.store.clear(profile)
+        else:
+            self.lge_password.clear()
 
     def reset(self):
         for profile in BROKERS:
@@ -63,4 +84,5 @@ class GuiSession:
 
     def close(self):
         self.store.close()
+        self.lge_password.close()
         self.intents = dict.fromkeys(PROFILE_NAMES, Intent.STOP)
