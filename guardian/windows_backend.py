@@ -106,6 +106,27 @@ class WindowsAPI:
             self._close(handle)
         return entries
 
+    def parent_pids(self):
+        """Окремий Toolhelp snapshot зв'язків PID, без командних рядків."""
+        handle = self._snapshot(2, 0)
+        if handle in (None, ctypes.c_void_p(-1).value):
+            raise self._error()
+        parents = {}
+        try:
+            entry = _Entry()
+            entry.size = ctypes.sizeof(entry)
+            more = self._first(handle, ctypes.byref(entry))
+            while more:
+                if entry.pid in parents:
+                    raise RuntimeError("PROCESS_INVENTORY_AMBIGUOUS")
+                parents[entry.pid] = entry.parent
+                more = self._next(handle, ctypes.byref(entry))
+            if ctypes.get_last_error() != 18:
+                raise self._error()
+        finally:
+            self._close(handle)
+        return parents
+
     def _identity(self, pid):
         handle = self._open(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
         if not handle:

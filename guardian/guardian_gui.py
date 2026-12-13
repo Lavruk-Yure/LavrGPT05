@@ -3,8 +3,10 @@
 Без керування процесами, авторизації, JAB або API-запитів.
 """
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QBrush, QColor
+from pathlib import Path
+
+from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtGui import QBrush, QColor, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -18,8 +20,11 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
+    QStyle,
+    QSystemTrayIcon,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -36,6 +41,9 @@ TEXT = {
         "source": "Конфігурація",
         "refresh": "Оновити стан",
         "exit": "Вихід",
+        "tray_show": "Відкрити Guardian",
+        "tray_hide": "Згорнути в трей",
+        "tray_note": "Згортання — у трей; Вихід — завершення Guardian.",
         "settings": "Налаштування шляхів",
         "save": "Зберегти",
         "cancel": "Скасувати",
@@ -75,6 +83,9 @@ TEXT = {
         "source": "Configuration",
         "refresh": "Refresh status",
         "exit": "Exit",
+        "tray_show": "Open Guardian",
+        "tray_hide": "Minimize to tray",
+        "tray_note": "Minimize to tray; Exit closes Guardian.",
         "settings": "Executable paths",
         "save": "Save",
         "cancel": "Cancel",
@@ -308,7 +319,8 @@ class GuardianWindow(QMainWindow):
         self.results = None
         self.error_type = None
         self.session = GuiSession()
-        self.setWindowTitle("LGE Guardian — G07-03/04")
+        self.exiting = False
+        self.setWindowTitle("LGE Guardian — G07-06")
         self.resize(1180, 400)
         self.setMinimumSize(760, 300)
         panel = QWidget(self)
@@ -376,14 +388,89 @@ class GuardianWindow(QMainWindow):
         self.language.currentIndexChanged.connect(self.update_view)
         self.settings_button.clicked.connect(self.edit_paths)
         self.refresh_button.clicked.connect(self.refresh)
-        self.exit_button.clicked.connect(self.close)
+        self.exit_button.clicked.connect(self.exit_guardian)
         self.credentials_button.clicked.connect(self.edit_credentials)
         self.run_button.clicked.connect(self.request_run)
         self.stop_button.clicked.connect(self.request_stop)
         self.table.itemSelectionChanged.connect(self.update_controls)
+        self.tray = QSystemTrayIcon(self)
+        self.tray_menu = QMenu(self)
+        self.tray_show = self.tray_menu.addAction("")
+        self.tray_hide = self.tray_menu.addAction("")
+        self.tray_menu.addSeparator()
+        self.tray_exit = self.tray_menu.addAction("")
+        self.setup_tray()
         self.refresh()
         self.table.selectRow(0)
         self.table.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def setup_tray(self):
+        """Трей не володіє credentials і не змінює наміри профілів."""
+        icon = QIcon(str(Path(__file__).with_name("LGE_Guardian.ico")))
+        if icon.isNull():
+            icon = self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
+        QApplication.setWindowIcon(icon)
+        self.setWindowIcon(icon)
+        self.tray.setIcon(icon)
+        self.tray.setToolTip("LGE Guardian — OBSERVE_ONLY")
+        self.tray_show.triggered.connect(self.restore_from_tray)
+        self.tray_hide.triggered.connect(self.minimize_to_tray)
+        self.tray_exit.triggered.connect(self.exit_guardian)
+        self.tray.setContextMenu(self.tray_menu)
+        self.tray.activated.connect(self.tray_activated)
+        if QSystemTrayIcon.isSystemTrayAvailable() and not icon.isNull():
+            self.tray.show()
+
+    def tray_available(self):
+        return self.tray.isVisible() and QSystemTrayIcon.isSystemTrayAvailable()
+
+    def minimize_to_tray(self):
+        if self.exiting or QApplication.activeModalWidget() is not None:
+            return
+        if self.tray_available():
+            self.hide()
+        else:
+            self.showMinimized()
+
+    def restore_from_tray(self):
+        if self.exiting:
+            return
+        if self.isMinimized() or not self.isVisible():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        if QApplication.activeModalWidget() is None:
+            self.table.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def tray_activated(self, reason):
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.restore_from_tray()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if (
+            event.type() == QEvent.Type.WindowStateChange
+            and self.isMinimized()
+            and hasattr(self, "tray")
+            and self.tray_available()
+        ):
+            QTimer.singleShot(0, self.hide_if_minimized)
+
+    def hide_if_minimized(self):
+        if self.isMinimized() and self.tray_available():
+            self.minimize_to_tray()
+
+    def exit_guardian(self):
+        # Спочатку завершуємо відкритий модальний діалог штатним шляхом.
+        if QApplication.activeModalWidget() is not None:
+            self.restore_from_tray()
+            return
+        if self.close():
+            # Приховане вікно може не викликати lastWindowClosed.
+            QApplication.quit()
 
     def selected_profile(self):
         row = self.table.currentRow()
@@ -438,6 +525,8 @@ class GuardianWindow(QMainWindow):
             self.update_view()
 
     def closeEvent(self, event):
+        self.exiting = True
+        self.tray.hide()
         self.session.close()
         super().closeEvent(event)
 
@@ -477,11 +566,18 @@ class GuardianWindow(QMainWindow):
         self.note_label.setText(strings["note"])
         self.refresh_button.setText(strings["refresh"])
         self.exit_button.setText(strings["exit"])
+        self.tray_show.setText(strings["tray_show"])
+        self.tray_hide.setText(strings["tray_hide"])
+        self.tray_exit.setText(strings["exit"])
+        self.tray_hide.setEnabled(self.tray_available())
         self.settings_button.setText(strings["settings"])
         self.credentials_button.setText(strings["credentials"])
         self.run_button.setText(strings["run"])
         self.stop_button.setText(strings["stop"])
-        self.session_note.setText(strings["session_note"])
+        note = strings["session_note"]
+        if self.tray_available():
+            note += " " + strings["tray_note"]
+        self.session_note.setText(note)
         self.table.setHorizontalHeaderLabels(strings["columns"])
         results = {row[0]: row[1:] for row in self.results or []}
         for index, (name, path) in enumerate(self.profiles.items()):
@@ -551,4 +647,5 @@ def run_gui(profiles, source, port, backend_factory, observer, config_path):
     try:
         return app.exec()
     finally:
+        window.tray.hide()
         window.session.close()
