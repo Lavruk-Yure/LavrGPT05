@@ -4,6 +4,7 @@
 """
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QBrush, QColor, QIcon
@@ -32,7 +33,11 @@ from PySide6.QtWidgets import (
 )
 
 from guardian.guardian_config import Intent, save_executable_paths, windows_path
-from guardian.gui_session import GuiSession
+from guardian.gui_session import BROKERS, GuiSession
+
+if TYPE_CHECKING:
+    from guardian.gui_recovery import GuiRecovery, RecoveryFactory
+
 
 TEXT = {
     "uk": {
@@ -303,9 +308,20 @@ class CredentialsDialog(QDialog):
 
 
 class GuardianWindow(QMainWindow):
-    """Відображає лише фактичні результати чинного OBSERVE_ONLY."""
+    """OBSERVE_ONLY за замовчуванням; recovery лише з явною фабрикою."""
 
-    def __init__(self, profiles, source, port, backend_factory, observer, config_path):
+    def __init__(
+        self,
+        profiles,
+        source,
+        port,
+        backend_factory,
+        observer,
+        config_path,
+        *,
+        test_recovery_factory: "RecoveryFactory | None" = None,
+        native_test_profile: str | None = None,
+    ):
         super().__init__()
         self.profiles = {
             name: windows_path(path) if path is not None else None
@@ -320,6 +336,19 @@ class GuardianWindow(QMainWindow):
         self.error_type = None
         self.session = GuiSession()
         self.exiting = False
+        if native_test_profile is not None and (
+            native_test_profile not in BROKERS or test_recovery_factory is None
+        ):
+            raise ValueError("NATIVE_TEST_PROFILE_REQUIRED")
+        self.native_test_profile = native_test_profile
+        self.recovery: "GuiRecovery | None" = None
+        self.recovery_timer = QTimer(self)
+        if test_recovery_factory is not None:
+            from guardian.gui_recovery import GuiRecovery as RecoveryController
+
+            self.recovery = RecoveryController(self.session, test_recovery_factory)
+            self.recovery_timer.setInterval(500)
+            self.recovery_timer.timeout.connect(self.advance_recovery)
         self.setWindowTitle("LGE Guardian — G07-06")
         self.resize(1180, 400)
         self.setMinimumSize(760, 300)
@@ -345,7 +374,7 @@ class GuardianWindow(QMainWindow):
         self.source_label.setWordWrap(True)
         self.source_label.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.source_label)
-        self.table = QTableWidget(len(self.profiles), 7)
+        self.table = QTableWidget(len(self.profiles), 8 if self.recovery else 7)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -403,6 +432,8 @@ class GuardianWindow(QMainWindow):
         self.refresh()
         self.table.selectRow(0)
         self.table.setFocus(Qt.FocusReason.OtherFocusReason)
+        if self.recovery is not None:
+            self.recovery_timer.start()
 
     def setup_tray(self):
         """Трей не володіє credentials і не змінює наміри профілів."""
@@ -412,7 +443,8 @@ class GuardianWindow(QMainWindow):
         QApplication.setWindowIcon(icon)
         self.setWindowIcon(icon)
         self.tray.setIcon(icon)
-        self.tray.setToolTip("LGE Guardian — OBSERVE_ONLY")
+        mode = "TEST_ONLY" if self.recovery else "OBSERVE_ONLY"
+        self.tray.setToolTip(f"LGE Guardian — {mode}")
         self.tray_show.triggered.connect(self.restore_from_tray)
         self.tray_hide.triggered.connect(self.minimize_to_tray)
         self.tray_exit.triggered.connect(self.exit_guardian)
@@ -484,18 +516,43 @@ class GuardianWindow(QMainWindow):
             f"{strings['selected_profile']}: {name or '—'}"
         )
         stopped = self.session.intents.get(name) == Intent.STOP
-        self.credentials_button.setEnabled(
-            name is not None and stopped and bool(self.profiles.get(name))
+        idle = not self.exiting and (self.recovery is None or self.recovery.can_run)
+        selected_allowed = (
+            self.native_test_profile is None or name == self.native_test_profile
         )
-        self.run_button.setEnabled(stopped and bool(self.profiles.get(name)))
-        self.stop_button.setEnabled(name is not None)
+        self.credentials_button.setEnabled(
+            idle
+            and selected_allowed
+            and name is not None
+            and stopped
+            and bool(self.profiles.get(name))
+        )
+        broker = self.recovery is None or name in BROKERS
+        self.run_button.setEnabled(
+            idle
+            and selected_allowed
+            and broker
+            and stopped
+            and bool(self.profiles.get(name))
+        )
+        self.stop_button.setEnabled(not self.exiting and name is not None)
         self.settings_button.setEnabled(
-            all(intent == Intent.STOP for intent in self.session.intents.values())
+            idle
+            and self.native_test_profile is None
+            and all(intent == Intent.STOP for intent in self.session.intents.values())
         )
 
     def edit_credentials(self):
         name = self.selected_profile()
-        if name is None or self.session.intents[name] != Intent.STOP:
+        if self.native_test_profile is not None and name != self.native_test_profile:
+            return
+        if (
+            name is None
+            or self.session.intents[name] != Intent.STOP
+            or self.exiting
+            or self.recovery is not None
+            and not self.recovery.can_run
+        ):
             return
         dialog = CredentialsDialog(
             self,
@@ -511,26 +568,66 @@ class GuardianWindow(QMainWindow):
         self.update_view()
 
     def request_run(self):
+        if self.exiting or (
+            self.native_test_profile is not None
+            and self.selected_profile() != self.native_test_profile
+        ):
+            return
         try:
-            self.session.request_run(self.selected_profile(), self.profiles)
-        except ValueError as exc:
+            if self.recovery is None:
+                self.session.request_run(self.selected_profile(), self.profiles)
+            else:
+                self.recovery.run(self.selected_profile(), self.profiles)
+        except (ValueError, RuntimeError, TypeError, OSError, LookupError) as exc:
             strings = TEXT[self.language.currentData()]
-            QMessageBox.warning(self, strings["action_error"], str(exc))
+            code = str(exc) if self.recovery is None else type(exc).__name__
+            QMessageBox.warning(self, strings["action_error"], code)
         self.update_view()
 
     def request_stop(self):
         name = self.selected_profile()
-        if name is not None:
-            self.session.stop(name)
+        if name is not None and not self.exiting:
+            if self.recovery is None:
+                self.session.stop(name)
+            else:
+                self.recovery.stop(name)
             self.update_view()
+
+    def advance_recovery(self):
+        recovery = self.recovery
+        if recovery is None:
+            return
+        previous = dict(recovery.states), recovery.can_run
+        recovery.advance()
+        if previous != (recovery.states, recovery.can_run):
+            self.update_view()
+        if self.exiting and recovery.exit_ready and self.close():
+            QApplication.quit()
 
     def closeEvent(self, event):
         self.exiting = True
+        if self.recovery is not None:
+            self.recovery.begin_exit()
+            if not self.recovery.exit_ready:
+                event.ignore()
+                # При Exit з трея стан DRAINING/CLOSE_FAULT має бути видимим.
+                if not self.isVisible() or self.isMinimized():
+                    self.showNormal()
+                self.update_view()
+                return
+            self.recovery_timer.stop()
         self.tray.hide()
         self.session.close()
         super().closeEvent(event)
 
     def edit_paths(self):
+        if (
+            self.exiting
+            or self.native_test_profile is not None
+            or self.recovery is not None
+            and not self.recovery.can_run
+        ):
+            return
         dialog = PathsDialog(
             self,
             self.profiles,
@@ -561,7 +658,11 @@ class GuardianWindow(QMainWindow):
     def update_view(self):
         """Зміна мови не запускає повторного спостереження."""
         strings = TEXT[self.language.currentData()]
-        self.mode_label.setText(strings["mode"])
+        self.mode_label.setText(
+            f"NATIVE PAPER TEST_ONLY — {self.native_test_profile}"
+            if self.native_test_profile is not None
+            else "Recovery — TEST_ONLY" if self.recovery else strings["mode"]
+        )
         self.source_label.setText(f"{strings['source']}: {self.source}")
         self.note_label.setText(strings["note"])
         self.refresh_button.setText(strings["refresh"])
@@ -575,10 +676,31 @@ class GuardianWindow(QMainWindow):
         self.run_button.setText(strings["run"])
         self.stop_button.setText(strings["stop"])
         note = strings["session_note"]
+        if self.recovery is not None:
+            note = (
+                "TEST_ONLY: model I/O; STOP revokes dispatch; "
+                "DRAINING waits for worker cleanup; LGE recovery disabled."
+                if self.language.currentData() == "en"
+                else "TEST_ONLY: модельні I/O; STOP відкликає дозвіл; "
+                "DRAINING — завершення worker; відновлення LGE вимкнено."
+            )
+        if self.native_test_profile is not None:
+            note = (
+                "TEST_ONLY: real Paper launch/login. STOP revokes new actions; "
+                "DRAINING waits for cleanup. LGE recovery disabled. "
+                "Process/PID: use Refresh."
+                if self.language.currentData() == "en"
+                else "TEST_ONLY: реальний запуск і вхід Paper. STOP забороняє "
+                "нові дії; DRAINING — завершення worker. Відновлення LGE "
+                "вимкнено. Процес/PID: кнопка Оновити."
+            )
         if self.tray_available():
             note += " " + strings["tray_note"]
         self.session_note.setText(note)
-        self.table.setHorizontalHeaderLabels(strings["columns"])
+        columns = strings["columns"]
+        if self.recovery is not None:
+            columns += ("Recovery TEST_ONLY",)
+        self.table.setHorizontalHeaderLabels(columns)
         results = {row[0]: row[1:] for row in self.results or []}
         for index, (name, path) in enumerate(self.profiles.items()):
             state, pid, listener = results.get(name, ("UNKNOWN", None, None))
@@ -593,6 +715,8 @@ class GuardianWindow(QMainWindow):
                 credential_status,
                 self.session.intents[name].value,
             )
+            if self.recovery is not None:
+                values += (self.recovery.status(name),)
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 item.setToolTip(value)
@@ -619,14 +743,35 @@ class GuardianWindow(QMainWindow):
                     item.setForeground(QBrush(QColor(foreground)))
                     item.setBackground(QBrush(QColor(background)))
                 self.table.setItem(index, column, item)
-        if self.error_type:
+        if self.recovery is not None:
+            status = (
+                "NATIVE PAPER TEST_ONLY; REAL_LAUNCH_LOGIN; NO_BROKER_API"
+                if self.native_test_profile is not None
+                else "TEST_ONLY; NO_REAL_LAUNCH; NO_BROKER_API"
+            )
+            if self.recovery.close_fault:
+                status += "; EXIT_BLOCKED: CLOSE_FAULT"
+            elif self.exiting and not self.recovery.exit_ready:
+                status += "; EXIT_WAIT_WORKER"
+            self.status_label.setText(status)
+        elif self.error_type:
             self.status_label.setText(f"{strings['error']}: {self.error_type}")
         else:
             self.status_label.setText(strings["ok"])
         self.update_controls()
 
 
-def run_gui(profiles, source, port, backend_factory, observer, config_path):
+def run_gui(
+    profiles,
+    source,
+    port,
+    backend_factory,
+    observer,
+    config_path,
+    *,
+    test_recovery_factory: "RecoveryFactory | None" = None,
+    native_test_profile: str | None = None,
+):
     """Окремий явний GUI-режим, без зміни консольного режиму."""
     app = QApplication([])
     window = GuardianWindow(
@@ -636,6 +781,8 @@ def run_gui(profiles, source, port, backend_factory, observer, config_path):
         backend_factory,
         observer,
         config_path,
+        test_recovery_factory=test_recovery_factory,
+        native_test_profile=native_test_profile,
     )
     window.show()
     # Центруємо зовнішню рамку у робочій області основного екрана.

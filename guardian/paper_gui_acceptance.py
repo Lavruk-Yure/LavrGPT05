@@ -1,0 +1,225 @@
+"""G07-05B-05A TEST_ONLY: явне нативне приймання GUI, лише Paper.
+
+Штатний --gui не змінюється. Один вибраний брокер на сеанс GUI.
+AuthFence відкриває worker RecoveryPump; не створюємо і не скидаємо його.
+"""
+
+import argparse
+import ntpath
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from time import monotonic
+
+from guardian import active_auth_executor as gateway_auth
+from guardian import tws_active_recovery as tws_auth
+from guardian.auth_fence import AuthFence
+from guardian.guardian_config import Intent, IntentStore, Profile
+from guardian.guardian_core import Guardian
+from guardian.guardian_credentials import CredentialStore
+from guardian.gui_recovery import RecoveryFactory, RecoverySession
+from guardian.java_access_bridge import login_window
+from guardian.LGE_Guardian import default_config_path, observe, resolve_profiles
+from guardian.native_recovery import run_worker
+from guardian.process_identity import WindowsIdentityAPI
+from guardian.process_monitor import current_session_id
+from guardian.recovery_cycle import CycleResult, RecoveryCycle
+from guardian.recovery_native_session import (
+    AUTH_TIMEOUT, GATEWAY, NAMES, TWS, build_native_pair,
+)
+from guardian.recovery_permission import RecoveryPermission
+from guardian.single_instance import InstanceLock
+from guardian.tws_recovery_session import is_login_window
+from guardian.windows_backend import WindowsAPI, WindowsBackend
+from guardian.worker_ipc import wipe
+
+
+def fence_directory(profile: str) -> Path:
+    if profile == GATEWAY:
+        return gateway_auth.fence_directory()
+    if profile == TWS:
+        return tws_auth.fence_path().parent
+    raise ValueError('BROKER_PROFILE_REQUIRED')
+
+
+def checked_paths(profile: str, paths: dict[str, str | None]) -> dict[str, str]:
+    if profile not in (GATEWAY, TWS) or set(paths) != set(NAMES):
+        raise ValueError('ALL_PATHS_REQUIRED')
+    result = {}
+    for name, path in paths.items():
+        if not path or ntpath.basename(path).casefold() != NAMES[name]:
+            raise ValueError('PROFILE_PATH_MISMATCH')
+        result[name] = path
+    exe = Path(result[profile])
+    if not exe.is_file():
+        raise RuntimeError('BROKER_EXE_UNAVAILABLE')
+    if not (exe.parent / 'jre/bin/windowsaccessbridge-64.dll').is_file():
+        raise RuntimeError('JAB_DLL_UNAVAILABLE')
+    return result
+
+
+def gateway_login_ready(pid: int) -> bool:
+    # Лише HWND/title. Повну Paper-форму перевіряє ізольований JAB worker.
+    try:
+        return bool(login_window(pid))
+    except RuntimeError as exc:
+        if str(exc) == 'LOGIN_WINDOW_ABSENT_OR_AMBIGUOUS':
+            return False
+        raise
+
+
+def check_fence(fence: AuthFence) -> None:
+    if not fence.path.is_file():
+        raise RuntimeError('FENCE_UNAVAILABLE')
+
+
+def preflight(profile: str, paths: dict[str, str | None]) -> None:
+    checked_paths(profile, paths)
+    fence = AuthFence(fence_directory(profile))
+    check_fence(fence)
+    with fence:
+        if fence.pending():
+            raise RuntimeError('INHERITED_PENDING_OPERATOR_REQUIRED')
+    print(f'PREFLIGHT_PASS; PROFILE={profile}; FENCE_PENDING=False; NO_SUBMIT',
+          flush=True)
+
+
+@contextmanager
+def native_session(profile: str, paths: dict[str, str | None],
+                   store: CredentialStore, permission: RecoveryPermission,
+                   lease: object) -> Iterator[Callable[[], CycleResult]]:
+    """Викликається тільки в робочому потоці, без persistent RUN intent."""
+    resolved = checked_paths(profile, paths)
+    fence = AuthFence(fence_directory(profile))
+    check_fence(fence)
+    with fence, tempfile.TemporaryDirectory(prefix='lge-paper-') as tmp:
+        if fence.pending():
+            raise RuntimeError('INHERITED_PENDING_OPERATOR_REQUIRED')
+        launches = dispatches = submits = 0
+
+        def launch(args, *, cwd, shell):
+            nonlocal launches
+            child = subprocess.Popen(args, cwd=cwd, shell=shell)
+            launches += 1
+            print(f'LAUNCH; PROFILE={profile}; PID={child.pid}; COUNT={launches}',
+                  flush=True)
+            return child
+
+        def exchange(frame, command, deadline):
+            nonlocal dispatches
+            dispatches += 1
+            # До передачі frame делегату очищення залишається нашим.
+            try:
+                print(f'AUTH_WORKER_DISPATCH; PROFILE={profile}; '
+                      f'COUNT={dispatches}', flush=True)
+            except BaseException:
+                wipe(frame)
+                raise
+            return gateway_auth.exchange_active(frame, command, deadline)
+
+        backend, adapter = build_native_pair(
+            profile, resolved, fence, store, permission, lease,
+            api=WindowsAPI(), identity_api=WindowsIdentityAPI(),
+            session_provider=current_session_id, launcher=launch,
+            exchange=exchange, runner=run_worker,
+            login_ready=gateway_login_ready if profile == GATEWAY else is_login_window,
+            clock=monotonic, test_coexistence=True,
+        )
+        profiles = {profile: Profile(
+            profile, resolved[profile], enabled=True, auto_start=True,
+            auto_recover=True, initial_intent=Intent.RUN,
+            missing_grace=3, startup_grace=90, max_attempts=3,
+        )}
+        # Не читаємо/пишемо штатний intent.json. RUN діє тільки в цьому GUI.
+        core = Guardian(
+            profiles, IntentStore(Path(tmp) / 'intent.json', profiles),
+            backend, backend.session_id, lambda *_a, **_kw: None, monotonic,
+        )
+        cycle = RecoveryCycle(
+            core, adapter, store, fence=fence, profile=profile,
+            auth_timeout=AUTH_TIMEOUT, test_ready_exit=adapter.confirm_ready_exit,
+        )
+        previous = None
+
+        def tick() -> CycleResult:
+            nonlocal previous, submits
+            result = cycle.tick(authorize_submission=True)
+            submits += int(result.submitted)
+            pending = fence.pending()
+            guard = cycle.guard
+            pid = guard.target.pid if guard is not None else 0
+            process = result.process.value if result.process else '-'
+            state = process, result.auth.value, pending, pid, launches, submits
+            if state != previous:
+                print(f'RECOVERY; PROFILE={profile}; PID={pid}; PROCESS={process}; '
+                      f'STATE={result.auth.value}; FENCE_PENDING={pending}; '
+                      f'LAUNCHES={launches}; SUBMITS_REPORTED={submits}', flush=True)
+                previous = state
+            return result
+
+        print(f'RUN_SESSION_OPEN; PROFILE={profile}; FENCE_PENDING=False', flush=True)
+        try:
+            yield tick
+        finally:
+            # Не змінюємо fence: навіть при STOP невизначений результат
+            # залишиться PENDING. Не закриваємо брокерські процеси.
+            print(f'RUN_SESSION_DRAINED; PROFILE={profile}; '
+                  f'FENCE_PENDING={fence.pending()}; LAUNCHES={launches}; '
+                  f'AUTH_DISPATCHES={dispatches}; SUBMITS_REPORTED={submits}',
+                  flush=True)
+
+
+def make_factory(selected: str) -> RecoveryFactory:
+    def factory(profile, paths, store, permission, lease) -> RecoverySession:
+        if profile != selected:
+            raise ValueError('PAPER_TEST_PROFILE_MISMATCH')
+        # noinspection PyTypeChecker
+        return native_session(profile, paths, store, permission, lease)
+
+    return factory
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description='G07-05B-05A Paper GUI TEST_ONLY')
+    parser.add_argument('--profile', required=True, choices=(GATEWAY, TWS))
+    parser.add_argument('--confirm-paper', action='store_true', required=True)
+    parser.add_argument('--config', type=Path)
+    args = parser.parse_args(argv)
+    try:
+        if os.name != 'nt' or getattr(sys, 'frozen', False):
+            raise RuntimeError('WINDOWS_PYTHON_REQUIRED')
+        if current_session_id() <= 0:
+            raise RuntimeError('INTERACTIVE_SESSION_REQUIRED')
+        paths, source = resolve_profiles(args.config, {})
+        # Один екземпляр нативного приймання незалежно від профілю.
+        lock = gateway_auth.fence_directory().parent / 'paper_gui_acceptance.lock'
+        with InstanceLock(lock):
+            preflight(args.profile, paths)
+            from guardian.guardian_gui import run_gui
+
+            print('G07-05B-05A NATIVE_PAPER_TEST_ONLY; INTENT=STOP; '
+                  'NO_BROKER_API; LGE_RECOVERY_DISABLED', flush=True)
+            return run_gui(
+                paths, source, 4002, WindowsBackend, observe,
+                args.config or default_config_path(),
+                test_recovery_factory=make_factory(args.profile),
+                native_test_profile=args.profile,
+            )
+    except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        # Лише фіксовані діагностичні коди, без довільного тексту винятків.
+        code = str(exc) if isinstance(exc, RuntimeError) and str(exc) in {
+            'WINDOWS_PYTHON_REQUIRED', 'INTERACTIVE_SESSION_REQUIRED',
+            'BROKER_EXE_UNAVAILABLE', 'JAB_DLL_UNAVAILABLE', 'FENCE_UNAVAILABLE',
+            'INHERITED_PENDING_OPERATOR_REQUIRED', 'LOCAL_STATE_PATH_REQUIRED',
+        } else type(exc).__name__
+        print(f'G07-05B-05A BLOCKED; CODE={code}; CHECK_UI; DO_NOT_DELETE_FENCE',
+              flush=True)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

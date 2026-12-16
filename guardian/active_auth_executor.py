@@ -25,6 +25,7 @@ from guardian.native_recovery import (
 )
 from guardian.process_identity import IdentityGuard, WindowsIdentityAPI
 from guardian.windows_backend import WindowsBackend
+from guardian.recovery_worker_context import add_worker_context, worker_context
 from guardian.worker_ipc import HEADER, MAX_FIELD, PROFILE, read_exact, wipe
 from guardian.worker_job import BOOL, DWORD, JobAPI, JobWorker, require
 
@@ -267,12 +268,20 @@ def run_action(args, stream, store):
     require(job.in_job(-1, None, c.byref(member)), "JOB_QUERY_FAILED")
     if not member.value:
         raise RuntimeError("JOB_MEMBERSHIP_REQUIRED")
-    target = check_isolation(backend, guard, args.gateway, lge)
+    coexist = worker_context(args, guard, backend, api)
+
+    def check_context():
+        if coexist is not None:
+            coexist()
+            return verify_target(backend, guard, args.gateway)
+        return check_isolation(backend, guard, args.gateway, lge)
+
+    target = check_context()
     hwnd = login_window(target.pid)
     fence_path = Path(args.fence)
 
     def identity():
-        check_isolation(backend, guard, args.gateway, lge)
+        check_context()
         require_pending(fence_path)
 
     def verify():
@@ -441,10 +450,13 @@ def main() -> int:
     parser.add_argument("--fence", help=argparse.SUPPRESS)
     if os.name != "nt":
         return 2
+    add_worker_context(parser)
     args = parser.parse_args()
     try:
         if args.worker is not None:
             return worker(args)
+        if args.test_coexistence is not None:
+            return 2
         return parent(args)
     # noinspection PyBroadException
     except (Exception, KeyboardInterrupt) as exc:

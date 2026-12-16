@@ -19,6 +19,7 @@ from guardian.process_identity import IdentityGuard, WindowsIdentityAPI
 from guardian.tws_form import Control, FORM_CANDIDATE, check_form
 from guardian import tws_ready_probe as ready
 from guardian.windows_backend import WindowsBackend
+from guardian.recovery_worker_context import add_worker_context, worker_context
 
 PROFILE = "TWS"
 REQUIRED = frozenset({"editable", "enabled", "focusable", "showing", "visible"})
@@ -129,12 +130,19 @@ def worker(args):
             or guard.target.created != args.created):
         raise RuntimeError("IDENTITY_CHANGED")
 
-    def verify(expected=None):
+    coexist = worker_context(args, guard, backend, api)
+
+    def identity():
+        if coexist is not None:
+            coexist()
         verify_target(backend, guard, args.tws)
+
+    def verify(expected=None):
+        identity()
         windows = frozenset(target_windows(args.pid))
         if expected is not None and windows != expected:
             raise RuntimeError("WINDOW_CONTEXT_CHANGED")
-        verify_target(backend, guard, args.tws)
+        identity()
         return windows
 
     verify()
@@ -148,6 +156,7 @@ def main():
     parser.add_argument("--tws", required=True)
     for name in ("pid", "created", "owner-pid", "owner-created"):
         parser.add_argument(f"--{name}", type=int, required=True)
+    add_worker_context(parser)
     args = parser.parse_args()
     if os.name != "nt":
         return 2

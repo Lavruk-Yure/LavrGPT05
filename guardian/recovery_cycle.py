@@ -1,5 +1,6 @@
 """Координація recovery одного брокерського профілю."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -57,6 +58,7 @@ class RecoveryCycle:
         auth_timeout: float = 90,
         fence: AuthFence | None = None,
         profile: str = PROFILE,
+        test_ready_exit: Callable[[IdentityGuard, Exception], bool] | None = None,
     ) -> None:
         if profile not in (PROFILE, "TWS"):
             raise ValueError("UNSUPPORTED_RECOVERY_PROFILE")
@@ -79,6 +81,8 @@ class RecoveryCycle:
         self._retired = set()
         self._pending = False
         self._blocked = False
+        self._test_ready_exit = test_ready_exit
+        self._ready_guard: IdentityGuard | None = None
 
     def _verify(self, guard: IdentityGuard) -> None:
         target = guard.verify()
@@ -104,6 +108,7 @@ class RecoveryCycle:
         if self.guard is not None:
             self._retired.add(self.guard.target)
         self.guard = None
+        self._ready_guard = None
         self.machine = AuthMachine(auth_timeout=self.auth_timeout)
 
     def _operator(self, process: State | None = None) -> CycleResult:
@@ -158,14 +163,26 @@ class RecoveryCycle:
             guard = self.guard
             if guard.target.pid != pid:
                 return self._operator(process)
-            self._verify(guard)
-            observation = self.adapter.observe(guard)
-            self._verify(guard)
-            if self.core.intents[self.profile] != Intent.RUN:
-                if self._pending:
-                    self._blocked = True
-                return CycleResult(process, AuthState.STOP)
-            allowed = authorize_submission and self.adapter.launched_here(guard)
+            try:
+                self._verify(guard)
+                observation = self.adapter.observe(guard)
+                self._verify(guard)
+                if self.core.intents[self.profile] != Intent.RUN:
+                    if self._pending:
+                        self._blocked = True
+                    return CycleResult(process, AuthState.STOP)
+                allowed = authorize_submission and self.adapter.launched_here(guard)
+            except (OSError, RuntimeError) as exc:
+                # TEST_ONLY: лише пасивна помилка після підтвердженого READY.
+                # Нова ітерація core сама перевірить inventory та missing_grace.
+                if (self._test_ready_exit is not None
+                        and self._ready_guard is guard and not self._pending
+                        and self.fence is not None and not self.fence.pending()
+                        and self.core.intents[self.profile] == Intent.RUN
+                        and self._test_ready_exit(guard, exc) is True):
+                    self._retire()
+                    return CycleResult(None, AuthState.STARTING)
+                raise
             decision = self.machine.step(
                 observation,
                 now=self.core.clock(),
@@ -179,6 +196,7 @@ class RecoveryCycle:
                 if self._pending and self.fence is not None:
                     self.fence.resolve_ready()
                 self._pending = False
+                self._ready_guard = guard if allowed else None
             if not decision.submit_once:
                 return CycleResult(process, decision.state)
             self._pending = True

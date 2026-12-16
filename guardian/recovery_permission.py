@@ -42,6 +42,11 @@ class RecoveryPermission:
         with self._lock:
             self._lease = None
 
+    @property
+    def fault(self):
+        with self._lock:
+            return self._fault
+
     def dispatch(self, lease: object, action: Callable[[], object]):
         """Перевірка і резервування — одна операція; lock не охоплює дію."""
         with self._lock:

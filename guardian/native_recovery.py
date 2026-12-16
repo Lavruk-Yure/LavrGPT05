@@ -21,6 +21,7 @@ from guardian.LGE_Guardian import DEFAULT_GATEWAY, resolve_profiles
 from guardian.process_identity import IdentityGuard, WindowsIdentityAPI
 from guardian.recovery_cycle import PROFILE, RecoveryCycle
 from guardian.windows_backend import WindowsBackend
+from guardian.recovery_worker_context import add_worker_context, worker_context
 
 EMPTY_PORTS = ("NOT_LISTENING", "NOT_LISTENING")
 WORKER_TIMEOUT = 60
@@ -186,7 +187,14 @@ def worker(args) -> Observation:
         or guard.target.created != args.created
     ):
         raise RuntimeError("IDENTITY_CHANGED")
-    verify_target(backend, guard, args.gateway)
+    coexist = worker_context(args, guard, backend, api)
+
+    def identity():
+        if coexist is not None:
+            coexist()
+        return verify_target(backend, guard, args.gateway)
+
+    identity()
     try:
         windows = target_windows(args.pid)
     except RuntimeError:
@@ -195,7 +203,7 @@ def worker(args) -> Observation:
         return Observation.UNKNOWN
 
     def verify():
-        verify_target(backend, guard, args.gateway)
+        identity()
         if target_windows(args.pid) != windows:
             raise RuntimeError("TARGET_CHANGED")
 
@@ -246,6 +254,7 @@ def main():
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     for name in ("pid", "created", "owner-pid", "owner-created"):
         parser.add_argument(f"--{name}", type=int, help=argparse.SUPPRESS)
+    add_worker_context(parser)
     args = parser.parse_args()
     if os.name != "nt":
         print("G05-20B2A BLOCKED: WINDOWS_REQUIRED")
@@ -254,6 +263,8 @@ def main():
         if args.worker:
             print(worker(args).value, flush=True)
             return 0
+        if args.test_coexistence is not None:
+            return 2
         profiles, _ = resolve_profiles(args.config, {PROFILE: args.gateway})
         return smoke(profiles[PROFILE] or DEFAULT_GATEWAY)
     except (Exception, KeyboardInterrupt):

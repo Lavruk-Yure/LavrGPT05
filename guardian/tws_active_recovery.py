@@ -22,6 +22,7 @@ from guardian.java_access_bridge import STATES, _decode
 from guardian.LGE_Guardian import DEFAULT_GATEWAY, DEFAULT_LGE
 from guardian.native_recovery import verify_target
 from guardian.process_identity import IdentityGuard, WindowsIdentityAPI
+from guardian.recovery_worker_context import add_worker_context, worker_context
 from guardian.tws_form import FORM_CANDIDATE, Control, check_form
 from guardian.tws_native_recovery import (
     BUTTON_ROLES,
@@ -391,15 +392,11 @@ def worker(args):
     if args.owner != os.getppid() or args.worker <= 0:
         raise RuntimeError("OWNER_CHANGED")
     api = WindowsIdentityAPI()
-    backend = WindowsBackend(
-        [
-            args.tws,
-            args.gateway,
-            args.lge,
-            DEFAULT_GATEWAY,
-            DEFAULT_LGE,
-        ]
-    )
+    paths = [args.tws, args.gateway, args.lge, DEFAULT_GATEWAY, DEFAULT_LGE]
+    if getattr(args, "test_coexistence", None) is not None:
+        # Повний inventory перевіряє coexist; локальний backend лише для JAB.
+        paths = [args.tws]
+    backend = WindowsBackend(paths)
     guard = IdentityGuard(api, PROFILE, args.tws, args.pid, owner_pid=args.owner)
     own = api.read(os.getpid())
     if (
@@ -413,8 +410,11 @@ def worker(args):
     require(JobAPI().in_job(-1, None, c.byref(member)), "JOB_QUERY_FAILED")
     require(member.value, "JOB_MEMBERSHIP_REQUIRED")
     fence = PendingReader()
+    coexist = worker_context(args, guard, backend, api)
 
     def identity():
+        if coexist is not None:
+            coexist()
         verify_target(backend, guard, args.tws)
         fence.pending()
 
@@ -464,6 +464,7 @@ def main():
         parser.add_argument(f"--{name}", required=True)
     for name in ("pid", "created", "owner", "owner-created"):
         parser.add_argument(f"--{name}", type=int, required=True)
+    add_worker_context(parser)
     args = parser.parse_args()
     if os.name != "nt":
         return 2
