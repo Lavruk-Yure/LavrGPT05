@@ -59,6 +59,9 @@ class RecoveryCycle:
         fence: AuthFence | None = None,
         profile: str = PROFILE,
         test_ready_exit: Callable[[IdentityGuard, Exception], bool] | None = None,
+        test_ready_lge: Callable[
+            [IdentityGuard, Exception | None], AuthState | None
+        ] | None = None,
     ) -> None:
         if profile not in (PROFILE, "TWS"):
             raise ValueError("UNSUPPORTED_RECOVERY_PROFILE")
@@ -83,6 +86,8 @@ class RecoveryCycle:
         self._blocked = False
         self._test_ready_exit = test_ready_exit
         self._ready_guard: IdentityGuard | None = None
+        self._test_ready_lge = test_ready_lge
+        self._test_lge_wait = False
 
     def _verify(self, guard: IdentityGuard) -> None:
         target = guard.verify()
@@ -109,6 +114,7 @@ class RecoveryCycle:
             self._retired.add(self.guard.target)
         self.guard = None
         self._ready_guard = None
+        self._test_lge_wait = False
         self.machine = AuthMachine(auth_timeout=self.auth_timeout)
 
     def _operator(self, process: State | None = None) -> CycleResult:
@@ -129,6 +135,21 @@ class RecoveryCycle:
             # Без fence збережено лише попередній модельний режим G05-20A.
             if self.fence is not None and self.fence.pending() != self._pending:
                 return self._operator()
+            # TEST_ONLY: під час формування LGE жодного core.tick або Submit.
+            if self._test_lge_wait:
+                guard = self.guard
+                if (self._test_ready_lge is None or guard is None
+                        or self._ready_guard is not guard or self._pending
+                        or self.fence is None or self.fence.pending()
+                        or self.core.intents[self.profile] != Intent.RUN):
+                    return self._operator()
+                status = self._test_ready_lge(guard, None)
+                if status == AuthState.UNKNOWN:
+                    return CycleResult(State.RUNNING, AuthState.UNKNOWN)
+                if status != AuthState.READY:
+                    return self._operator()
+                self._test_lge_wait = False
+                return CycleResult(State.RUNNING, AuthState.READY)
             # Не дозволити core.tick запустити новий процес після
             # невизначеної авторизації попереднього процесу.
             if self._pending:
@@ -173,6 +194,14 @@ class RecoveryCycle:
                     return CycleResult(process, AuthState.STOP)
                 allowed = authorize_submission and self.adapter.launched_here(guard)
             except (OSError, RuntimeError) as exc:
+                # TEST_ONLY: тільки після READY,CLEAR — пасивне очікування LGE.
+                if (self._test_ready_lge is not None
+                        and self._ready_guard is guard and not self._pending
+                        and self.fence is not None and not self.fence.pending()
+                        and self.core.intents[self.profile] == Intent.RUN
+                        and self._test_ready_lge(guard, exc) == AuthState.UNKNOWN):
+                    self._test_lge_wait = True
+                    return CycleResult(State.RUNNING, AuthState.UNKNOWN)
                 # TEST_ONLY: лише пасивна помилка після підтвердженого READY.
                 # Нова ітерація core сама перевірить inventory та missing_grace.
                 if (self._test_ready_exit is not None

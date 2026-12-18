@@ -18,7 +18,8 @@ from guardian.guardian_config import executable_key
 from guardian.jab_ready_probe import port_snapshot
 from guardian.process_identity import IdentityGuard, NativeIdentity
 from guardian.native_recovery import (
-    EMPTY_PORTS, WORKER_TIMEOUT, NativeRecoveryAdapter, verify_target,
+    EMPTY_PORTS, WORKER_TIMEOUT, NativeRecoveryAdapter, diagnostic_fields,
+    verify_target,
 )
 from guardian.recovery_native_gate import NativeDispatchGate
 from guardian.recovery_worker_context import command_context
@@ -124,6 +125,7 @@ class PersistentBrokerAdapter:
         self.login_ready = login_ready
         self._login_target = None
         self._ready_target: NativeIdentity | None = None
+        self.ready_lge_members: tuple[NativeIdentity, ...] | None = None
         self._bound_guard: IdentityGuard | None = None
         self._runner = runner
         self._check_fence()
@@ -167,6 +169,7 @@ class PersistentBrokerAdapter:
         self._verify_target(guard)
         self._bound_guard = guard
         self._ready_target = None
+        self.ready_lge_members = None
         return guard
 
     def launched_here(self, guard):
@@ -200,6 +203,13 @@ class PersistentBrokerAdapter:
         self._verify_target(guard)
         if result == Observation.CONNECTED:
             self._ready_target = target
+            context = self.backend.context
+            # Остання успішно перевірена група, не результат невдалого refresh.
+            self.ready_lge_members = (
+                context.lge_members
+                if self.backend.test_coexistence and context is not None
+                else None
+            )
         return result
 
     @staticmethod
@@ -231,6 +241,9 @@ class PersistentBrokerAdapter:
         print(f'READY_LOSS_PROBE; PROFILE={self.profile}; PID={pid}; '
               f'CODE={code or type(exc).__name__}; WINERROR={self._winerror(exc)}',
               flush=True)
+        if self.backend.test_coexistence:
+            print(f'READY_PROBE_DIAG; PROFILE={self.profile}; PID={pid}; '
+                  f'{diagnostic_fields(exc)}', flush=True)
 
         def denied(reason):
             print(f'READY_EXIT_DENIED; PROFILE={self.profile}; PID={pid}; '
@@ -251,7 +264,17 @@ class PersistentBrokerAdapter:
             if len(children) != 1:
                 return denied('OWN_CHILD_REQUIRED')
             owned = children[0]
-            if owned.poll() is None and code == 'WIN32_ACCESS_DENIED':
+            # G07-05B-05D-17 TEST_ONLY: будь-яка відмова пасивного Gateway
+            # worker після READY допускає лише очікування власного handle.
+            # Зміст діагностики не є доказом завершення процесу.
+            wait_worker = self.profile == GATEWAY and code == 'JAB_WORKER_FAILED'
+            if owned.poll() is None and (
+                code == 'WIN32_ACCESS_DENIED' or wait_worker
+            ):
+                if wait_worker:
+                    print(f'READY_EXIT_WAIT; PROFILE={self.profile}; PID={pid}; '
+                          'SOURCE=JAB_WORKER_FAILED; TIMEOUT=1.0',
+                          flush=True)
                 # TerminateProcess може ще завершуватися. Чекаємо лише
                 # на збережений handle власного Popen, максимум одну секунду.
                 try:

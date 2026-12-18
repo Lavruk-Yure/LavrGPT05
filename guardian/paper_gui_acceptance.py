@@ -139,9 +139,13 @@ def native_session(profile: str, paths: dict[str, str | None],
             profiles, IntentStore(Path(tmp) / 'intent.json', profiles),
             backend, backend.session_id, lambda *_a, **_kw: None, monotonic,
         )
+        from guardian.ready_lge_startup import ReadyLgeStartup
+
+        lge_startup = ReadyLgeStartup(adapter) if profile == GATEWAY else None
         cycle = RecoveryCycle(
             core, adapter, store, fence=fence, profile=profile,
             auth_timeout=AUTH_TIMEOUT, test_ready_exit=adapter.confirm_ready_exit,
+            test_ready_lge=lge_startup,
         )
         previous = None
 

@@ -32,9 +32,20 @@ def _bind(lib, name, result, *args):
     return fn
 
 
-def _require(result):
+# G07-05B-05D-10: лише метадані відмови для TEST_ONLY діагностики.
+# Тип та текст OSError незмінні, winerror навмисно не присвоюємо.
+IDENTITY_QUERY_OPERATIONS = frozenset({
+    "OPEN_PROCESS", "QUERY_IMAGE", "GET_PROCESS_TIMES", "OPEN_PROCESS_TOKEN",
+    "GET_TOKEN_USER", "GET_TOKEN_SESSION",
+})
+
+
+def _require(result, operation, pid):
     if not result:
-        raise OSError("IDENTITY_QUERY_FAILED")
+        last_error = c.get_last_error()
+        error = OSError("IDENTITY_QUERY_FAILED")
+        setattr(error, "_identity_query", (operation, pid, last_error))
+        raise error
 
 
 class WindowsIdentityAPI:
@@ -71,21 +82,23 @@ class WindowsIdentityAPI:
         self.valid_sid = _bind(security, "IsValidSid", w.BOOL, c.c_void_p)
         self.sid_length = _bind(security, "GetLengthSid", w.DWORD, c.c_void_p)
 
-    def _token_buffer(self, token, kind):
+    def _token_buffer(self, token, kind, pid):
         needed = w.DWORD()
         result = self.token_info(token, kind, None, 0, c.byref(needed))
         if result or c.get_last_error() != 122 or not 0 < needed.value <= 65536:
             raise OSError("IDENTITY_QUERY_FAILED")
         buf = c.create_string_buffer(needed.value)
-        _require(self.token_info(
-            token, kind, buf, c.sizeof(buf), c.byref(needed)
-        ))
+        operation = "GET_TOKEN_USER" if kind == 1 else "GET_TOKEN_SESSION"
+        _require(
+            self.token_info(token, kind, buf, c.sizeof(buf), c.byref(needed)),
+            operation, pid,
+        )
         if not 0 < needed.value <= c.sizeof(buf):
             raise OSError("IDENTITY_QUERY_FAILED")
         return buf, needed.value
 
-    def _user(self, token):
-        buf, size = self._token_buffer(token, 1)  # TokenUser
+    def _user(self, token, pid):
+        buf, size = self._token_buffer(token, 1, pid)  # TokenUser
         if size < c.sizeof(_TokenUser):
             raise OSError("IDENTITY_QUERY_FAILED")
         sid = _TokenUser.from_buffer(buf).sid
@@ -104,24 +117,30 @@ class WindowsIdentityAPI:
             raise ValueError("INVALID_PID")
         # PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
         handle = self.open(0x101000, False, pid)
-        _require(handle)
+        _require(handle, "OPEN_PROCESS", pid)
         try:
             if self.wait(handle, 0) != 258:  # WAIT_TIMEOUT: process alive
                 raise OSError("PROCESS_NOT_ALIVE")
             size = w.DWORD(32768)
             path = c.create_unicode_buffer(size.value)
-            _require(self.image(handle, 0, path, c.byref(size)))
+            _require(
+                self.image(handle, 0, path, c.byref(size)), "QUERY_IMAGE", pid
+            )
             created, exited, kernel, user = (w.FILETIME() for _ in range(4))
-            _require(self.times(
-                handle, c.byref(created), c.byref(exited),
-                c.byref(kernel), c.byref(user)
-            ))
+            _require(
+                self.times(handle, c.byref(created), c.byref(exited),
+                           c.byref(kernel), c.byref(user)),
+                "GET_PROCESS_TIMES", pid,
+            )
             timestamp = (created.dwHighDateTime << 32) | created.dwLowDateTime
             token = w.HANDLE()
-            _require(self.open_token(handle, 0x0008, c.byref(token)))  # TOKEN_QUERY
+            _require(
+                self.open_token(handle, 0x0008, c.byref(token)),  # TOKEN_QUERY
+                "OPEN_PROCESS_TOKEN", pid,
+            )
             try:
-                sid = self._user(token)
-                buf, used = self._token_buffer(token, 12)  # TokenSessionId
+                sid = self._user(token, pid)
+                buf, used = self._token_buffer(token, 12, pid)  # TokenSessionId
                 if used != c.sizeof(w.DWORD):
                     raise OSError("IDENTITY_QUERY_FAILED")
                 session = w.DWORD.from_buffer(buf).value

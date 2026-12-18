@@ -6,123 +6,94 @@
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtCore import QEvent, QTimer, Qt
 from PySide6.QtGui import QBrush, QColor, QIcon
 from PySide6.QtWidgets import (
-    QAbstractItemView,
-    QApplication,
-    QComboBox,
-    QDialog,
-    QDialogButtonBox,
-    QFileDialog,
-    QFormLayout,
-    QHBoxLayout,
-    QHeaderView,
-    QLabel,
-    QLineEdit,
-    QMainWindow,
-    QMenu,
-    QMessageBox,
-    QPushButton,
-    QStyle,
-    QSystemTrayIcon,
-    QTableWidget,
-    QTableWidgetItem,
-    QVBoxLayout,
-    QWidget,
+    QApplication, QComboBox, QHeaderView, QLabel, QMainWindow, QPushButton,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QHBoxLayout, QWidget,
+    QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+    QLineEdit, QMenu, QMessageBox, QStyle, QSystemTrayIcon,
 )
+
 
 from guardian.guardian_config import Intent, save_executable_paths, windows_path
 from guardian.gui_session import BROKERS, GuiSession
 
 if TYPE_CHECKING:
     from guardian.gui_recovery import GuiRecovery, RecoveryFactory
+    from guardian.gui_status_refresh import GuiStatusRefresh
 
 
 TEXT = {
-    "uk": {
-        "mode": "Лише спостереження — OBSERVE_ONLY",
-        "note": "PRESENT — процес наявний, а не READY. API не перевіряється.",
-        "source": "Конфігурація",
-        "refresh": "Оновити стан",
-        "exit": "Вихід",
-        "tray_show": "Відкрити Guardian",
-        "tray_hide": "Згорнути в трей",
-        "tray_note": "Згортання — у трей; Вихід — завершення Guardian.",
-        "settings": "Налаштування шляхів",
-        "save": "Зберегти",
-        "cancel": "Скасувати",
-        "browse": "Вибрати EXE",
-        "path_note": "Порожній шлях — не налаштовано. Політики не змінюються.",
-        "save_error": "Не вдалося зберегти конфігурацію",
-        "columns": (
-            "Профіль",
-            "Шлях EXE",
-            "Процес",
-            "PID",
-            "TCP Gateway",
-            "RAM_ONLY",
-            "Намір",
-        ),
-        "credentials": "Облікові дані",
-        "selected_profile": "Вибраний профіль",
-        "username": "Логін",
-        "password": "Пароль",
-        "loaded": "Є в RAM",
-        "empty": "Не введено",
-        "session_note": "RUN/STOP — намір сеансу, не запуск/закриття процесу. "
-        "STOP очищає credentials профілю. Recovery ще вимкнено.",
-        "credential_note": "Paper only. Дані не записуються у файл. "
-        "Вводь локально, без буфера обміну.",
-        "lge_credential_note": "Пароль LGE зберігається лише в RAM. "
-        "Вводь локально, без буфера обміну.",
-        "action_error": "Дію відхилено",
-        "run": "RUN",
-        "stop": "STOP",
-        "ok": "Спостереження успішне; запусків, авторизацій та API-запитів: 0",
-        "error": "Спостереження не виконано",
+    'uk': {
+        'mode': 'Лише спостереження — OBSERVE_ONLY',
+        'note': 'PRESENT — процес наявний, а не READY. API не перевіряється.',
+        'source': 'Конфігурація',
+        'refresh': 'Оновити стан',
+        'exit': 'Вихід',
+        'tray_show': 'Відкрити Guardian',
+        'tray_hide': 'Згорнути в трей',
+        'tray_note': 'Згортання — у трей; Вихід — завершення Guardian.',
+        'settings': 'Налаштування шляхів',
+        'save': 'Зберегти',
+        'cancel': 'Скасувати',
+        'browse': 'Вибрати EXE',
+        'path_note': 'Порожній шлях — не налаштовано. Політики не змінюються.',
+        'save_error': 'Не вдалося зберегти конфігурацію',
+        'columns': ('Профіль', 'Шлях EXE', 'Процес', 'PID', 'TCP Gateway',
+                    'RAM_ONLY', 'Намір'),
+        'credentials': 'Облікові дані',
+        'selected_profile': 'Вибраний профіль',
+        'username': 'Логін',
+        'password': 'Пароль',
+        'loaded': 'Є в RAM',
+        'empty': 'Не введено',
+        'session_note': 'RUN/STOP — намір сеансу, не запуск/закриття процесу. '
+                        'STOP очищає credentials профілю. Recovery ще вимкнено.',
+        'credential_note': 'Paper only. Дані не записуються у файл. '
+                           'Вводь локально, без буфера обміну.',
+        'lge_credential_note': 'Пароль LGE зберігається лише в RAM. '
+                               'Вводь локально, без буфера обміну.',
+        'action_error': 'Дію відхилено',
+        'run': 'RUN',
+        'stop': 'STOP',
+        'ok': 'Спостереження успішне; запусків, авторизацій та API-запитів: 0',
+        'error': 'Спостереження не виконано',
     },
-    "en": {
-        "mode": "Observation only — OBSERVE_ONLY",
-        "note": "PRESENT means process present, not READY. No API handshake.",
-        "source": "Configuration",
-        "refresh": "Refresh status",
-        "exit": "Exit",
-        "tray_show": "Open Guardian",
-        "tray_hide": "Minimize to tray",
-        "tray_note": "Minimize to tray; Exit closes Guardian.",
-        "settings": "Executable paths",
-        "save": "Save",
-        "cancel": "Cancel",
-        "browse": "Select EXE",
-        "path_note": "Empty path means not configured. Policies are unchanged.",
-        "save_error": "Could not save configuration",
-        "columns": (
-            "Profile",
-            "EXE path",
-            "Process",
-            "PID",
-            "Gateway TCP",
-            "RAM_ONLY",
-            "Intent",
-        ),
-        "credentials": "Credentials",
-        "selected_profile": "Selected profile",
-        "username": "Username",
-        "password": "Password",
-        "loaded": "In RAM",
-        "empty": "Not entered",
-        "session_note": "RUN/STOP is session intent, not process control. "
-        "STOP clears profile credentials. Recovery is disabled.",
-        "credential_note": "Paper only. Nothing is saved to a file. "
-        "Enter locally, without using the clipboard.",
-        "lge_credential_note": "LGE password is stored in RAM only. "
-        "Enter locally, without using the clipboard.",
-        "action_error": "Action blocked",
-        "run": "RUN",
-        "stop": "STOP",
-        "ok": "Observation successful; launches, logins and API requests: 0",
-        "error": "Observation failed",
+    'en': {
+        'mode': 'Observation only — OBSERVE_ONLY',
+        'note': 'PRESENT means process present, not READY. No API handshake.',
+        'source': 'Configuration',
+        'refresh': 'Refresh status',
+        'exit': 'Exit',
+        'tray_show': 'Open Guardian',
+        'tray_hide': 'Minimize to tray',
+        'tray_note': 'Minimize to tray; Exit closes Guardian.',
+        'settings': 'Executable paths',
+        'save': 'Save',
+        'cancel': 'Cancel',
+        'browse': 'Select EXE',
+        'path_note': 'Empty path means not configured. Policies are unchanged.',
+        'save_error': 'Could not save configuration',
+        'columns': ('Profile', 'EXE path', 'Process', 'PID', 'Gateway TCP',
+                    'RAM_ONLY', 'Intent'),
+        'credentials': 'Credentials',
+        'selected_profile': 'Selected profile',
+        'username': 'Username',
+        'password': 'Password',
+        'loaded': 'In RAM',
+        'empty': 'Not entered',
+        'session_note': 'RUN/STOP is session intent, not process control. '
+                        'STOP clears profile credentials. Recovery is disabled.',
+        'credential_note': 'Paper only. Nothing is saved to a file. '
+                           'Enter locally, without using the clipboard.',
+        'lge_credential_note': 'LGE password is stored in RAM only. '
+                               'Enter locally, without using the clipboard.',
+        'action_error': 'Action blocked',
+        'run': 'RUN',
+        'stop': 'STOP',
+        'ok': 'Observation successful; launches, logins and API requests: 0',
+        'error': 'Observation failed',
     },
 }
 
@@ -163,10 +134,10 @@ QPushButton#stopButton:disabled {
 """
 
 STATE_COLORS = {
-    "positive": ("#166534", "#dcfce7"),
-    "neutral": ("#475569", "#edf2f6"),
-    "warning": ("#92400e", "#fef3c7"),
-    "error": ("#991b1b", "#fee2e2"),
+    'positive': ('#166534', '#dcfce7'),
+    'neutral': ('#475569', '#edf2f6'),
+    'warning': ('#92400e', '#fef3c7'),
+    'error': ('#991b1b', '#fee2e2'),
 }
 
 
@@ -178,7 +149,7 @@ class PathsDialog(QDialog):
         self.config_path = config_path
         self.strings = strings
         self.saved_paths = None
-        self.setWindowTitle(strings["settings"])
+        self.setWindowTitle(strings['settings'])
         self.resize(740, 210)
         layout = QVBoxLayout(self)
         location = QLabel(str(config_path))
@@ -189,48 +160,43 @@ class PathsDialog(QDialog):
         self.edits = {}
         for name, path in profiles.items():
             row = QHBoxLayout()
-            edit = QLineEdit(windows_path(path or ""))
+            edit = QLineEdit(windows_path(path or ''))
             self.edits[name] = edit
             row.addWidget(edit, 1)
-            browse = QPushButton("…")
-            browse.setToolTip(strings["browse"])
+            browse = QPushButton('…')
+            browse.setToolTip(strings['browse'])
             browse.clicked.connect(
                 lambda _checked=False, field=edit: self.browse(field)
             )
             row.addWidget(browse)
             form.addRow(name, row)
         layout.addLayout(form)
-        note = QLabel(strings["path_note"])
+        note = QLabel(strings['path_note'])
         note.setWordWrap(True)
         layout.addWidget(note)
         buttons = QDialogButtonBox()
         save = buttons.addButton(QDialogButtonBox.StandardButton.Save)
         cancel = buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
-        save.setText(strings["save"])
-        cancel.setText(strings["cancel"])
+        save.setText(strings['save'])
+        cancel.setText(strings['cancel'])
         buttons.accepted.connect(self.save_paths)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
     def browse(self, field):
         path, _ = QFileDialog.getOpenFileName(
-            self,
-            self.strings["browse"],
-            field.text(),
-            "Executable (*.exe)",
+            self, self.strings['browse'], field.text(), 'Executable (*.exe)',
         )
         if path:
             field.setText(windows_path(path))
 
     def save_paths(self):
-        paths = {
-            name: windows_path(edit.text().strip()) or None
-            for name, edit in self.edits.items()
-        }
+        paths = {name: windows_path(edit.text().strip()) or None
+                 for name, edit in self.edits.items()}
         try:
             save_executable_paths(self.config_path, paths)
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            QMessageBox.warning(self, self.strings["save_error"], str(exc))
+            QMessageBox.warning(self, self.strings['save_error'], str(exc))
             return
         self.saved_paths = paths
         self.accept()
@@ -248,7 +214,7 @@ class CredentialsDialog(QDialog):
         layout = QVBoxLayout(self)
         form = QFormLayout()
         self.username_edit: QLineEdit | None = None
-        if profile != "LGE":
+        if profile != 'LGE':
             self.username_edit = QLineEdit()
         self.password = QLineEdit()
         for field in (self.username_edit, self.password):
@@ -259,18 +225,18 @@ class CredentialsDialog(QDialog):
             field.setDragEnabled(False)
             field.setAcceptDrops(False)
         if self.username_edit is not None:
-            form.addRow(strings["username"], self.username_edit)
-        form.addRow(strings["password"], self.password)
+            form.addRow(strings['username'], self.username_edit)
+        form.addRow(strings['password'], self.password)
         layout.addLayout(form)
-        key = "lge_credential_note" if profile == "LGE" else "credential_note"
+        key = 'lge_credential_note' if profile == 'LGE' else 'credential_note'
         note = QLabel(strings[key])
         note.setWordWrap(True)
         layout.addWidget(note)
         buttons = QDialogButtonBox()
         save = buttons.addButton(QDialogButtonBox.StandardButton.Save)
         cancel = buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
-        save.setText(strings["save"])
-        cancel.setText(strings["cancel"])
+        save.setText(strings['save'])
+        cancel.setText(strings['cancel'])
         buttons.accepted.connect(self.save_credentials)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -278,55 +244,43 @@ class CredentialsDialog(QDialog):
 
     def clear_fields(self, _result=0):
         if self.username_edit is not None:
-            self.username_edit.setText("")
-        self.password.setText("")
+            self.username_edit.setText('')
+        self.password.setText('')
 
     def save_credentials(self):
         username_buffer = bytearray()
         password = bytearray()
         saved = False
         try:
-            password = bytearray(self.password.text(), "utf-8")
+            password = bytearray(self.password.text(), 'utf-8')
             if self.username_edit is None:
                 self.session.put_lge_password(password)
             else:
-                username_buffer = bytearray(self.username_edit.text(), "utf-8")
+                username_buffer = bytearray(self.username_edit.text(), 'utf-8')
                 self.session.put(self.profile, username_buffer, password)
             saved = True
         except (ValueError, TypeError, RuntimeError):
             pass
         finally:
-            username_buffer[:] = b"\x00" * len(username_buffer)
-            password[:] = b"\x00" * len(password)
+            username_buffer[:] = b'\x00' * len(username_buffer)
+            password[:] = b'\x00' * len(password)
             self.clear_fields()
         if saved:
             self.accept()
         else:
-            QMessageBox.warning(
-                self, self.strings["action_error"], "INVALID_CREDENTIALS_OR_PROFILE"
-            )
+            QMessageBox.warning(self, self.strings['action_error'],
+                                'INVALID_CREDENTIALS_OR_PROFILE')
 
 
 class GuardianWindow(QMainWindow):
     """OBSERVE_ONLY за замовчуванням; recovery лише з явною фабрикою."""
 
-    def __init__(
-        self,
-        profiles,
-        source,
-        port,
-        backend_factory,
-        observer,
-        config_path,
-        *,
-        test_recovery_factory: "RecoveryFactory | None" = None,
-        native_test_profile: str | None = None,
-    ):
+    def __init__(self, profiles, source, port, backend_factory, observer, config_path,
+                 *, test_recovery_factory: 'RecoveryFactory | None' = None,
+                 native_test_profile: str | None = None):
         super().__init__()
-        self.profiles = {
-            name: windows_path(path) if path is not None else None
-            for name, path in profiles.items()
-        }
+        self.profiles = {name: windows_path(path) if path is not None else None
+                         for name, path in profiles.items()}
         self.source = source
         self.config_path = config_path
         self.port = port
@@ -339,35 +293,40 @@ class GuardianWindow(QMainWindow):
         if native_test_profile is not None and (
             native_test_profile not in BROKERS or test_recovery_factory is None
         ):
-            raise ValueError("NATIVE_TEST_PROFILE_REQUIRED")
+            raise ValueError('NATIVE_TEST_PROFILE_REQUIRED')
         self.native_test_profile = native_test_profile
-        self.recovery: "GuiRecovery | None" = None
+        self.status_refresh: 'GuiStatusRefresh | None' = None
+        if native_test_profile is not None:
+            from guardian.gui_status_refresh import GuiStatusRefresh as StatusRefresh
+            self.status_refresh = StatusRefresh(
+                backend_factory, observer, self.profiles, port,
+            )
+        self.recovery: 'GuiRecovery | None' = None
         self.recovery_timer = QTimer(self)
         if test_recovery_factory is not None:
             from guardian.gui_recovery import GuiRecovery as RecoveryController
-
             self.recovery = RecoveryController(self.session, test_recovery_factory)
             self.recovery_timer.setInterval(500)
             self.recovery_timer.timeout.connect(self.advance_recovery)
-        self.setWindowTitle("LGE Guardian — G07-06")
+        self.setWindowTitle('LGE Guardian — G07-06')
         self.resize(1180, 400)
         self.setMinimumSize(760, 300)
         panel = QWidget(self)
-        panel.setObjectName("guardianPanel")
+        panel.setObjectName('guardianPanel')
         panel.setStyleSheet(PANEL_STYLE)
         self.setCentralWidget(panel)
         layout = QVBoxLayout(panel)
         top = QHBoxLayout()
         self.mode_label = QLabel()
         self.mode_label.setStyleSheet(
-            "color: #205c69; font-weight: bold; font-size: 16px;"
+            'color: #205c69; font-weight: bold; font-size: 16px;'
         )
         top.addWidget(self.mode_label)
         top.addStretch()
         self.language = QComboBox()
-        self.language.addItem("Українська", "uk")
-        self.language.addItem("English", "en")
-        self.language.setCurrentIndex(self.language.findData("en"))
+        self.language.addItem('Українська', 'uk')
+        self.language.addItem('English', 'en')
+        self.language.setCurrentIndex(self.language.findData('en'))
         top.addWidget(self.language)
         layout.addLayout(top)
         self.source_label = QLabel()
@@ -393,10 +352,10 @@ class GuardianWindow(QMainWindow):
         self.credentials_button = QPushButton()
         self.run_button = QPushButton()
         self.stop_button = QPushButton()
-        self.run_button.setObjectName("runButton")
-        self.stop_button.setObjectName("stopButton")
+        self.run_button.setObjectName('runButton')
+        self.stop_button.setObjectName('stopButton')
         self.selected_profile_label = QLabel()
-        self.selected_profile_label.setObjectName("selectedProfile")
+        self.selected_profile_label.setObjectName('selectedProfile')
         controls.addWidget(self.selected_profile_label)
         controls.addStretch()
         controls.addWidget(self.credentials_button)
@@ -424,10 +383,10 @@ class GuardianWindow(QMainWindow):
         self.table.itemSelectionChanged.connect(self.update_controls)
         self.tray = QSystemTrayIcon(self)
         self.tray_menu = QMenu(self)
-        self.tray_show = self.tray_menu.addAction("")
-        self.tray_hide = self.tray_menu.addAction("")
+        self.tray_show = self.tray_menu.addAction('')
+        self.tray_hide = self.tray_menu.addAction('')
         self.tray_menu.addSeparator()
-        self.tray_exit = self.tray_menu.addAction("")
+        self.tray_exit = self.tray_menu.addAction('')
         self.setup_tray()
         self.refresh()
         self.table.selectRow(0)
@@ -437,14 +396,14 @@ class GuardianWindow(QMainWindow):
 
     def setup_tray(self):
         """Трей не володіє credentials і не змінює наміри профілів."""
-        icon = QIcon(str(Path(__file__).with_name("LGE_Guardian.ico")))
+        icon = QIcon(str(Path(__file__).with_name('LGE_Guardian.ico')))
         if icon.isNull():
             icon = self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
         QApplication.setWindowIcon(icon)
         self.setWindowIcon(icon)
         self.tray.setIcon(icon)
-        mode = "TEST_ONLY" if self.recovery else "OBSERVE_ONLY"
-        self.tray.setToolTip(f"LGE Guardian — {mode}")
+        mode = 'TEST_ONLY' if self.recovery else 'OBSERVE_ONLY'
+        self.tray.setToolTip(f'LGE Guardian — {mode}')
         self.tray_show.triggered.connect(self.restore_from_tray)
         self.tray_hide.triggered.connect(self.minimize_to_tray)
         self.tray_exit.triggered.connect(self.exit_guardian)
@@ -475,10 +434,8 @@ class GuardianWindow(QMainWindow):
             self.table.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def tray_activated(self, reason):
-        if reason in (
-            QSystemTrayIcon.ActivationReason.Trigger,
-            QSystemTrayIcon.ActivationReason.DoubleClick,
-        ):
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger,
+                      QSystemTrayIcon.ActivationReason.DoubleClick):
             self.restore_from_tray()
 
     def changeEvent(self, event):
@@ -486,7 +443,7 @@ class GuardianWindow(QMainWindow):
         if (
             event.type() == QEvent.Type.WindowStateChange
             and self.isMinimized()
-            and hasattr(self, "tray")
+            and hasattr(self, 'tray')
             and self.tray_available()
         ):
             QTimer.singleShot(0, self.hide_if_minimized)
@@ -517,48 +474,36 @@ class GuardianWindow(QMainWindow):
         )
         stopped = self.session.intents.get(name) == Intent.STOP
         idle = not self.exiting and (self.recovery is None or self.recovery.can_run)
-        selected_allowed = (
-            self.native_test_profile is None or name == self.native_test_profile
-        )
+        selected_allowed = (self.native_test_profile is None
+                            or name == self.native_test_profile)
         self.credentials_button.setEnabled(
-            idle
-            and selected_allowed
-            and name is not None
-            and stopped
+            idle and selected_allowed and name is not None and stopped
             and bool(self.profiles.get(name))
         )
         broker = self.recovery is None or name in BROKERS
         self.run_button.setEnabled(
-            idle
-            and selected_allowed
-            and broker
-            and stopped
+            idle and selected_allowed and broker and stopped
             and bool(self.profiles.get(name))
         )
         self.stop_button.setEnabled(not self.exiting and name is not None)
         self.settings_button.setEnabled(
-            idle
-            and self.native_test_profile is None
-            and all(intent == Intent.STOP for intent in self.session.intents.values())
+            idle and self.native_test_profile is None
+            and all(
+                intent == Intent.STOP for intent in self.session.intents.values()
+            )
         )
 
     def edit_credentials(self):
         name = self.selected_profile()
-        if self.native_test_profile is not None and name != self.native_test_profile:
+        if (self.native_test_profile is not None
+                and name != self.native_test_profile):
             return
-        if (
-            name is None
-            or self.session.intents[name] != Intent.STOP
-            or self.exiting
-            or self.recovery is not None
-            and not self.recovery.can_run
-        ):
+        if (name is None or self.session.intents[name] != Intent.STOP
+                or self.exiting or self.recovery is not None
+                and not self.recovery.can_run):
             return
         dialog = CredentialsDialog(
-            self,
-            name,
-            self.session,
-            TEXT[self.language.currentData()],
+            self, name, self.session, TEXT[self.language.currentData()],
         )
         try:
             dialog.exec()
@@ -568,10 +513,8 @@ class GuardianWindow(QMainWindow):
         self.update_view()
 
     def request_run(self):
-        if self.exiting or (
-            self.native_test_profile is not None
-            and self.selected_profile() != self.native_test_profile
-        ):
+        if self.exiting or (self.native_test_profile is not None
+                            and self.selected_profile() != self.native_test_profile):
             return
         try:
             if self.recovery is None:
@@ -581,8 +524,11 @@ class GuardianWindow(QMainWindow):
         except (ValueError, RuntimeError, TypeError, OSError, LookupError) as exc:
             strings = TEXT[self.language.currentData()]
             code = str(exc) if self.recovery is None else type(exc).__name__
-            QMessageBox.warning(self, strings["action_error"], code)
-        self.update_view()
+            QMessageBox.warning(self, strings['action_error'], code)
+        if self.status_refresh is not None:
+            self.refresh()
+        else:
+            self.update_view()
 
     def request_stop(self):
         name = self.selected_profile()
@@ -591,7 +537,10 @@ class GuardianWindow(QMainWindow):
                 self.session.stop(name)
             else:
                 self.recovery.stop(name)
-            self.update_view()
+            if self.status_refresh is not None:
+                self.refresh()
+            else:
+                self.update_view()
 
     def advance_recovery(self):
         recovery = self.recovery
@@ -600,15 +549,28 @@ class GuardianWindow(QMainWindow):
         previous = dict(recovery.states), recovery.can_run
         recovery.advance()
         if previous != (recovery.states, recovery.can_run):
-            self.update_view()
-        if self.exiting and recovery.exit_ready and self.close():
-            QApplication.quit()
+            if self.status_refresh is not None and not self.exiting:
+                self.refresh()
+            else:
+                self.update_view()
+        if self.exiting:
+            if recovery.exit_ready and self.close():
+                QApplication.quit()
+            return
+        if self.status_refresh is not None:
+            snapshot = self.status_refresh.advance()
+            if snapshot is not None:
+                self.results, self.error_type = snapshot
+                self.update_view()
 
     def closeEvent(self, event):
         self.exiting = True
         if self.recovery is not None:
             self.recovery.begin_exit()
-            if not self.recovery.exit_ready:
+            status_closed = (
+                self.status_refresh is None or self.status_refresh.close()
+            )
+            if not self.recovery.exit_ready or not status_closed:
                 event.ignore()
                 # При Exit з трея стан DRAINING/CLOSE_FAULT має бути видимим.
                 if not self.isVisible() or self.isMinimized():
@@ -621,18 +583,11 @@ class GuardianWindow(QMainWindow):
         super().closeEvent(event)
 
     def edit_paths(self):
-        if (
-            self.exiting
-            or self.native_test_profile is not None
-            or self.recovery is not None
-            and not self.recovery.can_run
-        ):
+        if (self.exiting or self.native_test_profile is not None
+                or self.recovery is not None and not self.recovery.can_run):
             return
         dialog = PathsDialog(
-            self,
-            self.profiles,
-            self.config_path,
-            TEXT[self.language.currentData()],
+            self, self.profiles, self.config_path, TEXT[self.language.currentData()],
         )
         if (
             dialog.exec() == QDialog.DialogCode.Accepted
@@ -646,8 +601,14 @@ class GuardianWindow(QMainWindow):
 
     def refresh(self):
         """Читає inventory та LISTEN; не створює активного адаптера."""
+        if self.exiting:
+            return
         self.results = None
         self.error_type = None
+        if self.status_refresh is not None:
+            self.status_refresh.request()
+            self.update_view()
+            return
         try:
             backend = self.backend_factory([p for p in self.profiles.values() if p])
             self.results = self.observer(backend, self.profiles, self.port)
@@ -659,62 +620,52 @@ class GuardianWindow(QMainWindow):
         """Зміна мови не запускає повторного спостереження."""
         strings = TEXT[self.language.currentData()]
         self.mode_label.setText(
-            f"NATIVE PAPER TEST_ONLY — {self.native_test_profile}"
-            if self.native_test_profile is not None
-            else "Recovery — TEST_ONLY" if self.recovery else strings["mode"]
+            f'NATIVE PAPER TEST_ONLY — {self.native_test_profile}'
+            if self.native_test_profile is not None else
+            'Recovery — TEST_ONLY' if self.recovery else strings['mode']
         )
         self.source_label.setText(f"{strings['source']}: {self.source}")
-        self.note_label.setText(strings["note"])
-        self.refresh_button.setText(strings["refresh"])
-        self.exit_button.setText(strings["exit"])
-        self.tray_show.setText(strings["tray_show"])
-        self.tray_hide.setText(strings["tray_hide"])
-        self.tray_exit.setText(strings["exit"])
+        self.note_label.setText(strings['note'])
+        self.refresh_button.setText(strings['refresh'])
+        self.exit_button.setText(strings['exit'])
+        self.tray_show.setText(strings['tray_show'])
+        self.tray_hide.setText(strings['tray_hide'])
+        self.tray_exit.setText(strings['exit'])
         self.tray_hide.setEnabled(self.tray_available())
-        self.settings_button.setText(strings["settings"])
-        self.credentials_button.setText(strings["credentials"])
-        self.run_button.setText(strings["run"])
-        self.stop_button.setText(strings["stop"])
-        note = strings["session_note"]
+        self.settings_button.setText(strings['settings'])
+        self.credentials_button.setText(strings['credentials'])
+        self.run_button.setText(strings['run'])
+        self.stop_button.setText(strings['stop'])
+        note = strings['session_note']
         if self.recovery is not None:
-            note = (
-                "TEST_ONLY: model I/O; STOP revokes dispatch; "
-                "DRAINING waits for worker cleanup; LGE recovery disabled."
-                if self.language.currentData() == "en"
-                else "TEST_ONLY: модельні I/O; STOP відкликає дозвіл; "
-                "DRAINING — завершення worker; відновлення LGE вимкнено."
-            )
+            note = ('TEST_ONLY: model I/O; STOP revokes dispatch; '
+                    'DRAINING waits for worker cleanup; LGE recovery disabled.'
+                    if self.language.currentData() == 'en' else
+                    'TEST_ONLY: модельні I/O; STOP відкликає дозвіл; '
+                    'DRAINING — завершення worker; відновлення LGE вимкнено.')
         if self.native_test_profile is not None:
-            note = (
-                "TEST_ONLY: real Paper launch/login. STOP revokes new actions; "
-                "DRAINING waits for cleanup. LGE recovery disabled. "
-                "Process/PID: use Refresh."
-                if self.language.currentData() == "en"
-                else "TEST_ONLY: реальний запуск і вхід Paper. STOP забороняє "
-                "нові дії; DRAINING — завершення worker. Відновлення LGE "
-                "вимкнено. Процес/PID: кнопка Оновити."
-            )
+            note = ('TEST_ONLY: real Paper launch/login. STOP revokes new actions; '
+                    'DRAINING waits for cleanup. LGE recovery disabled. '
+                    'Process/PID/TCP: auto refresh.'
+                    if self.language.currentData() == 'en'
+                    else 'TEST_ONLY: реальний запуск і вхід Paper. STOP забороняє '
+                    'нові дії; DRAINING — завершення worker. Відновлення LGE '
+                    'вимкнено. Процес/PID/TCP: автооновлення.')
         if self.tray_available():
-            note += " " + strings["tray_note"]
+            note += ' ' + strings['tray_note']
         self.session_note.setText(note)
-        columns = strings["columns"]
+        columns = strings['columns']
         if self.recovery is not None:
-            columns += ("Recovery TEST_ONLY",)
+            columns += ('Recovery TEST_ONLY',)
         self.table.setHorizontalHeaderLabels(columns)
         results = {row[0]: row[1:] for row in self.results or []}
         for index, (name, path) in enumerate(self.profiles.items()):
-            state, pid, listener = results.get(name, ("UNKNOWN", None, None))
+            state, pid, listener = results.get(name, ('UNKNOWN', None, None))
             loaded = self.session.has_credentials(name)
-            credential_status = strings["loaded" if loaded else "empty"]
-            values = (
-                name,
-                path or "NOT_CONFIGURED",
-                state,
-                str(pid) if pid is not None else "—",
-                listener or "—",
-                credential_status,
-                self.session.intents[name].value,
-            )
+            credential_status = strings['loaded' if loaded else 'empty']
+            values = (name, path or 'NOT_CONFIGURED', state,
+                      str(pid) if pid is not None else '—', listener or '—',
+                      credential_status, self.session.intents[name].value)
             if self.recovery is not None:
                 values += (self.recovery.status(name),)
             for column, value in enumerate(values):
@@ -723,64 +674,51 @@ class GuardianWindow(QMainWindow):
                 tone = None
                 if column == 2:
                     tone = {
-                        "PRESENT": "positive",
-                        "ABSENT": "neutral",
-                        "NOT_CONFIGURED": "warning",
-                        "UNKNOWN": "warning",
-                        "CONFLICT": "error",
-                    }.get(state, "warning")
+                        'PRESENT': 'positive', 'ABSENT': 'neutral',
+                        'NOT_CONFIGURED': 'warning', 'UNKNOWN': 'warning',
+                        'CONFLICT': 'error',
+                    }.get(state, 'warning')
                 elif column == 4 and listener is not None:
                     tone = {
-                        "LISTENING_OWNED": "positive",
-                        "LISTENER_CONFLICT": "error",
-                    }.get(str(listener), "warning")
+                        'LISTENING_OWNED': 'positive',
+                        'LISTENER_CONFLICT': 'error',
+                    }.get(str(listener), 'warning')
                 elif column == 5:
-                    tone = "positive" if loaded else "neutral"
+                    tone = 'positive' if loaded else 'neutral'
                 elif column == 6:
-                    tone = "positive" if value == "RUN" else "neutral"
+                    tone = 'positive' if value == 'RUN' else 'neutral'
                 if tone is not None:
                     foreground, background = STATE_COLORS[tone]
                     item.setForeground(QBrush(QColor(foreground)))
                     item.setBackground(QBrush(QColor(background)))
                 self.table.setItem(index, column, item)
         if self.recovery is not None:
-            status = (
-                "NATIVE PAPER TEST_ONLY; REAL_LAUNCH_LOGIN; NO_BROKER_API"
-                if self.native_test_profile is not None
-                else "TEST_ONLY; NO_REAL_LAUNCH; NO_BROKER_API"
-            )
+            status = ('NATIVE PAPER TEST_ONLY; REAL_LAUNCH_LOGIN; NO_BROKER_API'
+                      if self.native_test_profile is not None else
+                      'TEST_ONLY; NO_REAL_LAUNCH; NO_BROKER_API')
             if self.recovery.close_fault:
-                status += "; EXIT_BLOCKED: CLOSE_FAULT"
+                status += '; EXIT_BLOCKED: CLOSE_FAULT'
             elif self.exiting and not self.recovery.exit_ready:
-                status += "; EXIT_WAIT_WORKER"
+                status += '; EXIT_WAIT_WORKER'
+            elif self.exiting and self.status_refresh is not None:
+                status += '; EXIT_WAIT_STATUS'
+            elif self.status_refresh is not None and self.error_type:
+                status += f'; {strings["error"]}: {self.error_type}'
             self.status_label.setText(status)
         elif self.error_type:
             self.status_label.setText(f"{strings['error']}: {self.error_type}")
         else:
-            self.status_label.setText(strings["ok"])
+            self.status_label.setText(strings['ok'])
         self.update_controls()
 
 
-def run_gui(
-    profiles,
-    source,
-    port,
-    backend_factory,
-    observer,
-    config_path,
-    *,
-    test_recovery_factory: "RecoveryFactory | None" = None,
-    native_test_profile: str | None = None,
-):
+def run_gui(profiles, source, port, backend_factory, observer, config_path, *,
+            test_recovery_factory: 'RecoveryFactory | None' = None,
+            native_test_profile: str | None = None):
     """Окремий явний GUI-режим, без зміни консольного режиму."""
     app = QApplication([])
     window = GuardianWindow(
-        profiles,
-        source,
-        port,
-        backend_factory,
-        observer,
-        config_path,
+        profiles, source, port, backend_factory, observer, config_path,
         test_recovery_factory=test_recovery_factory,
         native_test_profile=native_test_profile,
     )
