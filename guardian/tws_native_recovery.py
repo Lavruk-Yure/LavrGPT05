@@ -14,7 +14,9 @@ from guardian.auth_state_machine import Observation
 from guardian.jab_paper_auth import PaperJAB
 from guardian.jab_ready_probe import target_windows
 from guardian.java_access_bridge import STATES, _decode
-from guardian.native_recovery import NativeRecoveryAdapter, verify_target
+from guardian.native_recovery import (
+    NativeRecoveryAdapter, TWS_QUIET_FLAG, diagnostic_fields, verify_target,
+)
 from guardian.process_identity import IdentityGuard, WindowsIdentityAPI
 from guardian.tws_form import Control, FORM_CANDIDATE, check_form
 from guardian import tws_ready_probe as ready
@@ -86,6 +88,19 @@ def observe_window(api, verify):
     return Observation.UNKNOWN
 
 
+def observe_paper_ui(api, verify):
+    """G07-05B-05G-19: тільки Paper UI, без читання Primary або click."""
+    initial = verify()
+    if len(initial) != 1:
+        return Observation.UNKNOWN
+    hwnd = next(iter(initial))
+    with ready.scan(api, hwnd, "data") as (_vm, refs, markers, _labels):
+        confirmed = ready.authenticated(markers) and len(refs) == 1
+    verify(initial)
+    return (Observation.PAPER_UI_AUTHENTICATED if confirmed
+            else Observation.UNKNOWN)
+
+
 class NativeTwsRecoveryAdapter(NativeRecoveryAdapter):
     """Спільний контракт recovery, TWS worker, без активної авторизації."""
 
@@ -95,8 +110,10 @@ class NativeTwsRecoveryAdapter(NativeRecoveryAdapter):
         verify_target(self.backend, guard, self.path)
         return guard
 
-    def observe(self, guard):
-        self.fence.pending()
+    def observe(self, guard, *, quiet=False):
+        pending = self.fence.pending()
+        if quiet and pending:
+            raise RuntimeError("QUIET_TWS_READY_REQUIRED")
         if guard.profile != PROFILE or guard.owner_pid != os.getpid():
             raise RuntimeError("OWNER_OR_PROFILE_CHANGED")
         target = verify_target(self.backend, guard, self.path)
@@ -109,6 +126,8 @@ class NativeTwsRecoveryAdapter(NativeRecoveryAdapter):
             "--owner-pid", str(guard.owner_pid),
             "--owner-created", str(guard.owner.created),
         ]
+        if quiet:
+            command.append(TWS_QUIET_FLAG)
         observed = self.runner(command)
         verify_target(self.backend, guard, self.path)
         if not isinstance(observed, Observation):
@@ -116,7 +135,7 @@ class NativeTwsRecoveryAdapter(NativeRecoveryAdapter):
         return observed
 
 
-def worker(args):
+def worker(args, *, observer=None):
     if args.owner_pid != os.getppid():
         raise RuntimeError("OWNER_CHANGED")
     api = WindowsIdentityAPI()
@@ -145,10 +164,16 @@ def worker(args):
         identity()
         return windows
 
+    if getattr(args, "test_quiet_paper_ui", False):
+        if coexist is None or observer is not None:
+            raise RuntimeError("COEXISTENCE_CONTEXT_REQUIRED")
+        observer = observe_paper_ui
+    if observer is None:
+        observer = observe_window
     verify()
     dll = Path(args.tws).parent / "jre/bin/windowsaccessbridge-64.dll"
     bridge = PaperJAB(dll, profile=PROFILE)
-    return observe_window(bridge, verify)
+    return observer(bridge, verify)
 
 
 def main():
@@ -157,13 +182,18 @@ def main():
     for name in ("pid", "created", "owner-pid", "owner-created"):
         parser.add_argument(f"--{name}", type=int, required=True)
     add_worker_context(parser)
+    parser.add_argument(TWS_QUIET_FLAG, action="store_true")
     args = parser.parse_args()
     if os.name != "nt":
         return 2
     try:
         print(worker(args).value, flush=True)
         return 0
-    except (Exception, KeyboardInterrupt):
+    # noinspection PyBroadException
+    except (Exception, KeyboardInterrupt) as exc:
+        if args.test_coexistence is not None:
+            fields = diagnostic_fields(exc, tws_ready=True)
+            print(f"JAB_WORKER_DIAG; {fields}", flush=True)
         return 2
 
 

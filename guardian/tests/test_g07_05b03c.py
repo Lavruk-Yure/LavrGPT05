@@ -112,8 +112,20 @@ class ModelIO:
                 raise AssertionError('WRONG_WORKER')
             if 'fixture-user' in str(command) or 'fixture-pass' in str(command):
                 raise AssertionError('SECRET_IN_ARGV')
-            if deadline != self.now + (gateway_auth.TIMEOUT if self.name == GATEWAY
-                                       else tws_auth.TIMEOUT):
+            flag = tws_auth.TEST_SUBMIT_DEADLINE_FLAG
+            extended_tws = self.name == TWS and '--test-coexistence' in command
+            if extended_tws:
+                if flag not in command or float(command[command.index(flag) + 1]) != (
+                    self.now + tws_auth.TIMEOUT
+                ):
+                    raise AssertionError('WRONG_SUBMIT_DEADLINE')
+                timeout = tws_auth.TEST_WORKER_TIMEOUT
+            else:
+                if flag in command:
+                    raise AssertionError('UNEXPECTED_SUBMIT_DEADLINE')
+                timeout = (gateway_auth.TIMEOUT if self.name == GATEWAY
+                           else tws_auth.TIMEOUT)
+            if deadline != self.now + timeout:
                 raise AssertionError('WRONG_DEADLINE')
             with CredentialStore() as received:
                 decoder = (gateway_auth.receive_active if self.name == GATEWAY

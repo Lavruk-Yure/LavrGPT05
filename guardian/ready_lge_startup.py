@@ -5,7 +5,7 @@ import os
 from guardian.auth_state_machine import AuthState, Observation
 from guardian.guardian_config import executable_key
 from guardian.process_identity import IdentityGuard, NativeIdentity
-from guardian.recovery_native_session import GATEWAY
+from guardian.recovery_native_session import GATEWAY, TWS
 
 
 LGE_STARTUP_TIMEOUT = 10.0
@@ -18,18 +18,20 @@ _CANDIDATE_ERRORS = {
 class ReadyLgeStartup:
     """Поява або завершення відомої групи LGE; без активного dispatch."""
 
-    def __init__(self, adapter):
+    def __init__(self, adapter, *, quiet_tws=False):
         self.adapter = adapter
+        self._profile = TWS if quiet_tws else GATEWAY
+        self._quiet_tws = quiet_tws
         self.backend = adapter.backend
         self.fence = adapter.fence
         self._closing_group = False
         self._deadline: float | None = None
         self._pinned: tuple[NativeIdentity, ...] = ()
 
-    def _check_gateway(self, guard: IdentityGuard) -> NativeIdentity:
-        if (self.adapter.profile != GATEWAY
+    def _check_broker(self, guard: IdentityGuard) -> NativeIdentity:
+        if (self.adapter.profile != self._profile
                 or not self.backend.test_coexistence
-                or guard.profile != GATEWAY
+                or guard.profile != self._profile
                 or guard.path != executable_key(self.adapter.path)
                 or guard.owner_pid != os.getpid()
                 or self.fence.pending()
@@ -42,12 +44,13 @@ class ReadyLgeStartup:
             and executable_key(child.args[0]) == guard.path
         ]
         if len(children) != 1 or children[0].poll() is not None:
-            raise RuntimeError('LGE_WAIT_GATEWAY_NOT_OWNED')
+            raise RuntimeError('LGE_WAIT_TWS_NOT_OWNED' if self._quiet_tws
+                               else 'LGE_WAIT_GATEWAY_NOT_OWNED')
         return target
 
     def _snapshot(self, guard: IdentityGuard) -> tuple[NativeIdentity, ...]:
         """Часткова група лише для очікування, не для context/worker args."""
-        target = self._check_gateway(guard)
+        target = self._check_broker(guard)
         paths = self.adapter.paths
         lge_path = executable_key(paths['LGE'])
         broker = []
@@ -74,8 +77,9 @@ class ReadyLgeStartup:
                 raise RuntimeError('LGE_WAIT_INVENTORY_CONFLICT')
         if broker != [target.pid] or len(identities) > 2:
             raise RuntimeError('LGE_WAIT_INVENTORY_INVALID')
-        if self._check_gateway(guard) != target:
-            raise RuntimeError('LGE_WAIT_GATEWAY_CHANGED')
+        if self._check_broker(guard) != target:
+            raise RuntimeError('LGE_WAIT_TWS_CHANGED' if self._quiet_tws
+                               else 'LGE_WAIT_GATEWAY_CHANGED')
         return tuple(sorted(identities, key=lambda item: item.pid))
 
     def _check_members(self, identities: tuple[NativeIdentity, ...]):
@@ -93,8 +97,8 @@ class ReadyLgeStartup:
              reason: str) -> AuthState | None:
         self._deadline = None
         self._pinned = ()
-        print(f'{self._event}_{reason}; PROFILE=IB_GATEWAY; PID={guard.target.pid}; '
-              'NO_ACTIVE_ACTION', flush=True)
+        print(f'{self._event}_{reason}; PROFILE={self._profile}; '
+              f'PID={guard.target.pid}; NO_ACTIVE_ACTION', flush=True)
         self._closing_group = False
         return status
 
@@ -102,10 +106,15 @@ class ReadyLgeStartup:
         if exc is not None:
             # Не довіряємо тексту діагностики як доказу: потрібен inventory.
             known = self.adapter.ready_lge_members
-            if (self._deadline is not None
-                    or known is None
-                    or not isinstance(exc, RuntimeError)
-                    or str(exc) not in _CANDIDATE_ERRORS):
+            candidate = isinstance(exc, RuntimeError) and str(exc) in _CANDIDATE_ERRORS
+            # TEST_ONLY G07-05B-05G-29-01: access denied під час exit LGE
+            # лише привід перевірити повний inventory, не доказ переходу.
+            access_denied = (
+                self._quiet_tws and isinstance(exc, PermissionError)
+                and getattr(exc, 'winerror', None) == 5
+            )
+            if (self._deadline is not None or known is None
+                    or not (candidate or access_denied)):
                 return None
             try:
                 current = self._snapshot(guard)
@@ -119,8 +128,9 @@ class ReadyLgeStartup:
                 return None
             self._pinned = current
             self._deadline = self.adapter.clock() + LGE_STARTUP_TIMEOUT
-            print(f'{self._event}_WAIT; PROFILE=IB_GATEWAY; PID={guard.target.pid}; '
-                  f'MEMBERS={len(self._pinned)}; TIMEOUT={LGE_STARTUP_TIMEOUT}; '
+            print(f'{self._event}_WAIT; PROFILE={self._profile}; '
+                  f'PID={guard.target.pid}; MEMBERS={len(self._pinned)}; '
+                  f'TIMEOUT={LGE_STARTUP_TIMEOUT}; '
                   'NO_ACTIVE_ACTION', flush=True)
             return AuthState.UNKNOWN
 
@@ -136,7 +146,16 @@ class ReadyLgeStartup:
                 return AuthState.UNKNOWN
             # Лише штатний суворий context + пасивний JAB READY probe.
             # Під час очікування core.tick та авторизація не викликаються.
-            if self.adapter.observe(guard) != Observation.CONNECTED:
+            # У quiet TWS повторний Primary probe не дозволено.
+            observation = (
+                self.adapter.observe_quiet_tws(guard) if self._quiet_tws
+                else self.adapter.observe(guard)
+            )
+            expected = (
+                Observation.PAPER_UI_AUTHENTICATED if self._quiet_tws
+                else Observation.CONNECTED
+            )
+            if observation != expected:
                 return self._end(None, guard, 'DENIED')
             if not self.adapter.launched_here(guard):
                 return self._end(None, guard, 'DENIED')
@@ -154,7 +173,8 @@ class ReadyLgeStartup:
                     (member.pid, member.created) for member in self._pinned
                 }:
                     return self._end(None, guard, 'DENIED')
-            self._check_gateway(guard)
+            self._check_broker(guard)
         except (OSError, RuntimeError, ValueError):
             return self._end(None, guard, 'DENIED')
-        return self._end(AuthState.READY, guard, 'CONFIRMED')
+        status = AuthState.PAPER_UI_LAST_READY if self._quiet_tws else AuthState.READY
+        return self._end(status, guard, 'CONFIRMED')

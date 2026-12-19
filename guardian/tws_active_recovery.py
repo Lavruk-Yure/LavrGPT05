@@ -6,38 +6,40 @@
 
 import argparse
 import ctypes as c
+import math
 import os
 import sqlite3
 import sys
 import time
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 from guardian.active_auth_executor import exchange_active
+from guardian.LGE_Guardian import DEFAULT_GATEWAY, DEFAULT_LGE
 from guardian.guardian_credentials import CredentialStore
 from guardian.jab_paper_auth import PaperJAB
 from guardian.jab_protected_input import MAX_FIELD, transfer_field
 from guardian.jab_ready_probe import target_windows
 from guardian.java_access_bridge import STATES, _decode
-from guardian.LGE_Guardian import DEFAULT_GATEWAY, DEFAULT_LGE
 from guardian.native_recovery import verify_target
 from guardian.process_identity import IdentityGuard, WindowsIdentityAPI
-from guardian.recovery_worker_context import add_worker_context, worker_context
-from guardian.tws_form import FORM_CANDIDATE, Control, check_form
+from guardian.tws_form import Control, FORM_CANDIDATE, check_form
+from guardian.tws_auth_diagnostics import Stage, WorkerDiagnostic
 from guardian.tws_native_recovery import (
-    BUTTON_ROLES,
-    PROFILE,
-    REQUIRED,
-    NativeTwsRecoveryAdapter,
+    BUTTON_ROLES, PROFILE, REQUIRED, NativeTwsRecoveryAdapter,
 )
 from guardian.tws_protected_submit import ProtectedSubmit
 from guardian.tws_ready_probe import authenticated, meta, scan
 from guardian.windows_backend import WindowsBackend
+from guardian.recovery_worker_context import add_worker_context, worker_context
 from guardian.worker_ipc import HEADER, read_exact, wipe
 from guardian.worker_job import BOOL, JobAPI, require
 
 MAGIC = b"LGET"
 TIMEOUT = 60
+# TEST_ONLY: попередній бюджет активної фази + окремий бюджет читання UI.
+TEST_WORKER_TIMEOUT = TIMEOUT + TIMEOUT
+TEST_SUBMIT_DEADLINE_FLAG = '--test-submit-deadline'
 FIELDS = {"Username": "text", "Password": "password text"}
 
 
@@ -108,9 +110,8 @@ class PendingReader:
         path = fence_path()
         if not path.is_file():
             raise RuntimeError("FENCE_UNAVAILABLE")
-        with closing(
-            sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1.0)
-        ) as db:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True,
+                                     timeout=1.0)) as db:
             if db.execute("PRAGMA user_version").fetchone() != (1,):
                 raise RuntimeError("FENCE_SCHEMA_INVALID")
             rows = db.execute("SELECT id,pending FROM fence").fetchall()
@@ -132,45 +133,18 @@ def worker_command(handle, guard, path, gateway, lge):
         "from guardian.tws_active_recovery import main; raise SystemExit(main())"
     )
     return [
-        str(exe),
-        "-I",
-        "-c",
-        bootstrap,
-        str(Path(__file__).resolve().parent.parent),
-        "--worker",
-        str(handle),
-        "--tws",
-        path,
-        "--gateway",
-        gateway,
-        "--lge",
-        lge,
-        "--pid",
-        str(guard.target.pid),
-        "--created",
-        str(guard.target.created),
-        "--owner",
-        str(guard.owner_pid),
-        "--owner-created",
-        str(guard.owner.created),
+        str(exe), "-I", "-c", bootstrap, str(Path(__file__).resolve().parent.parent),
+        "--worker", str(handle), "--tws", path, "--gateway", gateway, "--lge", lge,
+        "--pid", str(guard.target.pid), "--created", str(guard.target.created),
+        "--owner", str(guard.owner_pid), "--owner-created", str(guard.owner.created),
     ]
 
 
 class ActiveTwsRecoveryAdapter(NativeTwsRecoveryAdapter):
     """Явно активований адаптер; тільки процес, запущений цим Guardian."""
 
-    def __init__(
-        self,
-        backend,
-        path,
-        fence,
-        *,
-        gateway,
-        lge,
-        api=None,
-        exchange=exchange_active,
-        allow_submit=False,
-    ):
+    def __init__(self, backend, path, fence, *, gateway, lge, api=None,
+                 exchange=exchange_active, allow_submit=False):
         super().__init__(backend, path, fence, api=api)
         if type(allow_submit) is not bool:
             raise ValueError("INVALID_SUBMISSION_PERMISSION")
@@ -200,11 +174,7 @@ class ActiveTwsRecoveryAdapter(NativeTwsRecoveryAdapter):
             result = self.exchange(
                 frame,
                 lambda handle: worker_command(
-                    handle,
-                    guard,
-                    self.path,
-                    self.gateway,
-                    self.lge,
+                    handle, guard, self.path, self.gateway, self.lge,
                 ),
                 time.monotonic() + TIMEOUT,
             )
@@ -232,14 +202,8 @@ def login_scan(api, hwnd):
             role, states = meta(info)
             if role in BUTTON_ROLES:
                 name = _decode(info.name)
-                controls.append(
-                    Control(
-                        name,
-                        role,
-                        frozenset(STATES & states),
-                        bool(info.accessibleAction),
-                    )
-                )
+                controls.append(Control(name, role, frozenset(STATES & states),
+                                        bool(info.accessibleAction)))
                 if name == "Paper Log In" and role == "push button":
                     buttons.append((route, api.actions(vm, ref), ref))
                     keep = True
@@ -264,11 +228,8 @@ def login_scan(api, hwnd):
 
     try:
         visit(root, ())
-        if (
-            len(buttons) != 1
-            or set(refs) != set(FIELDS.values())
-            or check_form(tuple(controls), tuple(fields)) != FORM_CANDIDATE
-        ):
+        if (len(buttons) != 1 or set(refs) != set(FIELDS.values())
+                or check_form(tuple(controls), tuple(fields)) != FORM_CANDIDATE):
             raise RuntimeError("FORM_OR_MODE_BLOCKED")
         button_route, button_actions, button = buttons[0]
         if button_actions != ("click",):
@@ -282,8 +243,28 @@ def login_scan(api, hwnd):
             api.release(vm, retained_ref)
 
 
-def submit_form(api, hwnd, verify, fence, store):
+def require_submit_time(deadline):
+    if deadline is not None and time.monotonic() >= deadline:
+        raise RuntimeError("AUTH_TIMEOUT")
+
+
+def checked_submit_deadline(args):
+    deadline = getattr(args, 'test_submit_deadline', None)
+    if deadline is not None:
+        if (getattr(args, 'test_coexistence', None) is None
+                or type(deadline) not in (int, float) or not math.isfinite(deadline)
+                or deadline > time.monotonic() + TIMEOUT):
+            raise RuntimeError("AUTH_TIMEOUT")
+        require_submit_time(deadline)
+    return deadline
+
+
+def submit_form(api, hwnd, verify, fence, store, *, diagnostic=None,
+                submit_deadline=None):
     """Одна спроба; очищення тільки до фактичного натискання."""
+    if diagnostic is not None:
+        diagnostic.mark(Stage.FORM_PREPARE)
+    require_submit_time(submit_deadline)
     model = ProtectedSubmit(fence)
     if not model.begin_prearmed(True):
         raise RuntimeError("FENCE_PENDING_REQUIRED")
@@ -313,21 +294,19 @@ def submit_form(api, hwnd, verify, fence, store):
             if role != FIELDS[field] or not REQUIRED <= states:
                 raise RuntimeError("FIELD_CHANGED")
             if not clear:
+                require_submit_time(submit_deadline)
                 attempted.append(field)
+
+            def set_field(vm_id, field_ref, buffer):
+                if not clear:
+                    require_submit_time(submit_deadline)
+                # noinspection PyProtectedMember
+                return api._set_text(vm_id, field_ref, buffer)
+
             api.pump()
-            # Передаємо саме нативний setter, без копіювання credentials у str.
-            # noinspection PyProtectedMember
-            if not transfer_field(
-                store,
-                fence,
-                verify,
-                api._set_text,
-                vm,
-                ref,
-                field,
-                profile=PROFILE,
-                clear=clear,
-            ):
+            # Перевіряємо час безпосередньо перед setter, cleanup не блокуємо.
+            if not transfer_field(store, fence, verify, set_field, vm, ref,
+                                  field, profile=PROFILE, clear=clear):
                 raise RuntimeError("FIELD_WRITE_FAILED")
             verify()
 
@@ -343,29 +322,33 @@ def submit_form(api, hwnd, verify, fence, store):
                 raise RuntimeError("LOGIN_BUTTON_CHANGED")
             info = api.info(vm, ref)
             role, states = meta(info)
-            if (
-                role != "push button"
-                or not info.accessibleAction
-                or _decode(info.name) != "Paper Log In"
-                or not {"enabled", "showing", "visible"} <= states
-                or api.actions(vm, ref) != ("click",)
-            ):
+            if (role != "push button" or not info.accessibleAction
+                    or _decode(info.name) != "Paper Log In"
+                    or not {"enabled", "showing", "visible"} <= states
+                    or api.actions(vm, ref) != ("click",)):
                 raise RuntimeError("LOGIN_BUTTON_CHANGED")
             verify()
             if clicked or not fence.pending():
                 raise RuntimeError("SUBMIT_BLOCKED")
+            require_submit_time(submit_deadline)
             clicked = True
+            if diagnostic is not None:
+                diagnostic.mark(Stage.CLICK_ATTEMPTED)
             return bool(api.click(vm, ref))
 
     if enabled():
         raise RuntimeError("LOGIN_BUTTON_ALREADY_ENABLED")
     try:
+        if diagnostic is not None:
+            diagnostic.mark(Stage.FORM_INPUT)
         for field_name in FIELDS:
             write(field_name)
         wait_enabled(True)
         if not model.confirm_input(True):
             raise RuntimeError("INPUT_CONFIRMATION_BLOCKED")
         store.clear(PROFILE)
+        if diagnostic is not None:
+            diagnostic.mark(Stage.FORM_SUBMIT)
         if not model.submit(verify, observe, click):
             raise RuntimeError("PROTECTED_SUBMIT_BLOCKED")
     finally:
@@ -373,10 +356,11 @@ def submit_form(api, hwnd, verify, fence, store):
             if not clicked:
                 failed = False
                 for field_name in reversed(attempted):
+                    # Cleanup має спробувати очистити всі поля навіть при відмові.
+                    # noinspection PyBroadException
                     try:
                         write(field_name, clear=True)
-                    # noinspection PyBroadException
-                    except Exception:  # noqa
+                    except Exception:
                         failed = True
                 if failed:
                     raise RuntimeError("MANUAL_CLEAR_REQUIRED")
@@ -386,25 +370,23 @@ def submit_form(api, hwnd, verify, fence, store):
             store.clear(PROFILE)
 
 
-def worker(args):
+def worker(args, *, diagnostic=None):
     import msvcrt
 
     if args.owner != os.getppid() or args.worker <= 0:
         raise RuntimeError("OWNER_CHANGED")
+    submit_deadline = checked_submit_deadline(args)
     api = WindowsIdentityAPI()
     paths = [args.tws, args.gateway, args.lge, DEFAULT_GATEWAY, DEFAULT_LGE]
-    if getattr(args, "test_coexistence", None) is not None:
+    if getattr(args, 'test_coexistence', None) is not None:
         # Повний inventory перевіряє coexist; локальний backend лише для JAB.
         paths = [args.tws]
     backend = WindowsBackend(paths)
     guard = IdentityGuard(api, PROFILE, args.tws, args.pid, owner_pid=args.owner)
     own = api.read(os.getpid())
-    if (
-        own.sid != guard.owner.sid
-        or own.session_id != guard.owner.session_id
-        or guard.owner.created != args.owner_created
-        or guard.target.created != args.created
-    ):
+    if (own.sid != guard.owner.sid or own.session_id != guard.owner.session_id
+            or guard.owner.created != args.owner_created
+            or guard.target.created != args.created):
         raise RuntimeError("IDENTITY_CHANGED")
     member = BOOL()
     require(JobAPI().in_job(-1, None, c.byref(member)), "JOB_QUERY_FAILED")
@@ -418,6 +400,8 @@ def worker(args):
         verify_target(backend, guard, args.tws)
         fence.pending()
 
+    if diagnostic is not None:
+        diagnostic.mark(Stage.LOGIN_CONTEXT)
     identity()
     initial = target_windows(args.pid)
     if len(initial) != 1:
@@ -433,28 +417,87 @@ def worker(args):
     dll = Path(args.tws).parent / "jre/bin/windowsaccessbridge-64.dll"
     bridge = PaperJAB(dll, profile=PROFILE)
     verify()
+    if diagnostic is not None:
+        diagnostic.mark(Stage.IPC)
     os.set_handle_inheritable(args.worker, False)
     fd = msvcrt.open_osfhandle(args.worker, os.O_RDONLY | os.O_BINARY)
     with os.fdopen(fd, "rb", buffering=0) as stream, CredentialStore() as store:
         receive_frame(stream, store)
         verify()
         fence.accept_dispatch()
-        submit_form(bridge, hwnd, verify, fence, store)
+        submit_form(
+            bridge, hwnd, verify, fence, store, diagnostic=diagnostic,
+            submit_deadline=submit_deadline,
+        )
+        if diagnostic is not None:
+            diagnostic.mark(Stage.SUBMIT_RETURNED)
     # Після Submit тільки спостереження. PRIMARY перевірить RecoveryCycle.
+    return await_authenticated_ui(
+        bridge, args.pid, identity, diagnostic=diagnostic,
+        retry_scan_error=getattr(args, 'test_coexistence', None) is not None,
+    )
+
+
+def await_authenticated_ui(bridge, pid, identity, *, diagnostic=None,
+                           retry_scan_error=False):
+    """TEST_ONLY: один повтор читання JAB після успішного Submit.
+
+    Повтор не виконує input або click. Deadline батьківського job незмінний.
+    """
     deadline = time.monotonic() + TIMEOUT
+    scan_retried = False
     while time.monotonic() < deadline:
+        if diagnostic is not None:
+            diagnostic.mark(Stage.POST_SUBMIT_WINDOWS)
         identity()
-        windows = target_windows(args.pid)
+        windows = target_windows(pid)
         if len(windows) != 1:
             raise RuntimeError("OPERATOR_REQUIRED_WINDOW_CHANGE")
-        with scan(bridge, windows[0], "data") as (_, refs, markers, _):
-            if authenticated(markers) and len(refs) == 1:
-                identity()
-                if target_windows(args.pid) != windows:
-                    raise RuntimeError("WINDOW_CONTEXT_CHANGED")
-                return 0
+        if diagnostic is not None:
+            diagnostic.mark(Stage.POST_SUBMIT_SCAN)
+        # Окремо перехоплюємо лише відмову читання; identity/verify не повторюємо
+        # після їхніх помилок. ExitStack звільняє retained refs і при відмові.
+        # noinspection PyAbstractClass
+        with ExitStack() as stack:
+            try:
+                _, refs, markers, _ = stack.enter_context(
+                    scan(bridge, windows[0], "data"),
+                )
+            except RuntimeError as exc:
+                if (
+                    not retry_scan_error
+                    or scan_retried
+                    or exc.args not in (("JAB_ROOT_TIMEOUT",), ("CHILD_UNAVAILABLE",))
+                ):
+                    raise
+                scan_retried = True
+            else:
+                if authenticated(markers) and len(refs) == 1:
+                    if diagnostic is not None:
+                        diagnostic.mark(Stage.POST_SUBMIT_VERIFY)
+                    identity()
+                    if target_windows(pid) != windows:
+                        raise RuntimeError("WINDOW_CONTEXT_CHANGED")
+                    return 0
+        if diagnostic is not None:
+            diagnostic.mark(Stage.POST_SUBMIT_WAIT)
         time.sleep(0.5)
     raise RuntimeError("AUTHENTICATED_UI_TIMEOUT")
+
+
+def worker_status(args):
+    """Лише TEST_ONLY coexistence передає фіксований код відмови."""
+    diagnostic = (
+        WorkerDiagnostic() if getattr(args, 'test_coexistence', None) is not None
+        else None
+    )
+    try:
+        if diagnostic is None:
+            return worker(args)
+        return worker(args, diagnostic=diagnostic)
+    # noinspection PyBroadException
+    except (Exception, KeyboardInterrupt) as exc:
+        return diagnostic.failure(exc) if diagnostic is not None else 2
 
 
 def main():
@@ -465,13 +508,11 @@ def main():
     for name in ("pid", "created", "owner", "owner-created"):
         parser.add_argument(f"--{name}", type=int, required=True)
     add_worker_context(parser)
+    parser.add_argument(TEST_SUBMIT_DEADLINE_FLAG, type=float, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if os.name != "nt":
         return 2
-    try:
-        return worker(args)
-    except (Exception, KeyboardInterrupt):
-        return 2
+    return worker_status(args)
 
 
 if __name__ == "__main__":

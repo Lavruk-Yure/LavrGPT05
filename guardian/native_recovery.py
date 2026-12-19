@@ -29,6 +29,7 @@ from guardian.recovery_worker_context import add_worker_context, worker_context
 
 EMPTY_PORTS = ("NOT_LISTENING", "NOT_LISTENING")
 WORKER_TIMEOUT = 60
+TWS_QUIET_FLAG = "--test-quiet-paper-ui"
 
 
 # G07-05B-05D-07 TEST_ONLY: окремий канал діагностики. Ці коди
@@ -53,6 +54,14 @@ _DIAG_CODES = frozenset({
     "TARGET_IDENTITY_MISMATCH", "TARGET_PATH_MISMATCH", "TREE_LIMIT",
     "WINDOW_COUNT_INVALID", "WINDOW_CONTEXT_CHANGED",
 })
+# G07-05B-05G-11 TEST_ONLY: окремі коди пасивного TWS READY.
+_TWS_DIAG_CODES = frozenset({
+    "ACTION_INVALID", "AUTHENTICATED_UI_CHANGED", "AUTHENTICATED_UI_REQUIRED",
+    "BUTTON_AMBIGUOUS", "BUTTON_CHANGED", "CLICK_OUTCOME_UNKNOWN",
+    "DIALOG_CHANGED", "INITIAL_WINDOW_COUNT_INVALID", "PRIMARY_AMBIGUOUS",
+    "PRIMARY_STATUS_AMBIGUOUS", "PRIMARY_STATUS_UNKNOWN", "REPEAT_BLOCKED",
+    "UNEXPECTED_WINDOW_CHANGE", "WINDOW_TIMEOUT",
+})
 _DIAG_TYPES = frozenset({
     "RuntimeError", "OSError", "PermissionError", "ValueError", "TypeError",
     "ImportError", "ModuleNotFoundError", "AttributeError", "TimeoutError",
@@ -76,13 +85,14 @@ def _identity_query_fields(operation, pid, last_error):
     return f"; API={operation}; QUERY_PID={pid}; WINERROR={last_error}"
 
 
-def diagnostic_fields(exc):
+def diagnostic_fields(exc, *, tws_ready=False):
     """Повертає тільки фіксовані коди та номер рядка відомого модуля."""
     error_type = type(exc).__name__
     if error_type not in _DIAG_TYPES:
         error_type = "OTHER"
     code = "OTHER"
-    if len(exc.args) == 1 and type(exc.args[0]) is str and exc.args[0] in _DIAG_CODES:
+    codes = _DIAG_CODES | _TWS_DIAG_CODES if tws_ready else _DIAG_CODES
+    if len(exc.args) == 1 and type(exc.args[0]) is str and exc.args[0] in codes:
         code = exc.args[0]
     site, line = "OTHER", 0
     tb = exc.__traceback__
@@ -104,7 +114,7 @@ def diagnostic_fields(exc):
     return fields
 
 
-def _validated_worker_diag(output):
+def _validated_worker_diag(output, *, tws_ready=False):
     """Не ретранслює довільний stdout, навіть коли worker завершився помилкою."""
     prefix = b"JAB_WORKER_DIAG; "
     records = [line for line in output.splitlines() if line.startswith(prefix)]
@@ -122,8 +132,9 @@ def _validated_worker_diag(output):
     error_type, code, site, line = (
         part.decode("ascii") for part in match.groups()[:4]
     )
+    codes = _DIAG_CODES | _TWS_DIAG_CODES if tws_ready else _DIAG_CODES
     if (error_type not in _DIAG_TYPES | {"OTHER"}
-            or code not in _DIAG_CODES | {"OTHER"}
+            or code not in codes | {"OTHER"}
             or site not in _DIAG_MODULES | {"OTHER"}
             or (site == "OTHER") != (line == "0")):
         return None
@@ -141,21 +152,45 @@ def _validated_worker_diag(output):
     return fields
 
 
+def _tws_ready_attempts(stderr):
+    """Виводимо лише кількість відомих маркерів спроб, не текст stderr."""
+    lines = (stderr or b"").splitlines()
+    data = lines.count(b"DATA_CLICK_ATTEMPTED")
+    close = lines.count(b"CLOSE_CLICK_ATTEMPTED")
+    print(f"TWS_READY_WORKER_ACTIONS; DATA_CLICK_ATTEMPTS={data}; "
+          f"CLOSE_CLICK_ATTEMPTS={close}", flush=True)
+
+
 def run_worker(command, *, timeout=WORKER_TIMEOUT) -> Observation:
     """READ_ONLY worker; фіксований статус, TEST_ONLY — діагностика відмови."""
+    test_context = "--test-coexistence" in command
+    tws_ready = test_context and "guardian.tws_native_recovery" in command
+    quiet_tws = tws_ready and TWS_QUIET_FLAG in command
+    if TWS_QUIET_FLAG in command and not quiet_tws:
+        raise RuntimeError("JAB_WORKER_PROTOCOL")
     try:
         result = subprocess.run(
             command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE if tws_ready else subprocess.DEVNULL,
             timeout=timeout,
             check=False,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        if tws_ready:
+            _tws_ready_attempts(exc.stderr)
+            print("TWS_READY_WORKER_DIAG; CODE=JAB_WORKER_TIMEOUT", flush=True)
         raise RuntimeError("JAB_WORKER_TIMEOUT") from None
     if result.returncode != 0:
-        if "guardian.native_recovery" in command and "--test-coexistence" in command:
+        if tws_ready:
+            _tws_ready_attempts(result.stderr)
+            fields = _validated_worker_diag(result.stdout, tws_ready=True)
+            if fields is None:
+                fields = "STATUS=NO_STRUCTURED_DIAG"
+            print(f"TWS_READY_WORKER_DIAG; {fields}; "
+                  f"RETURN_CODE={result.returncode}", flush=True)
+        elif "guardian.native_recovery" in command and test_context:
             fields = _validated_worker_diag(result.stdout)
             if fields is None:
                 fields = "STATUS=NO_STRUCTURED_DIAG"
@@ -163,8 +198,21 @@ def run_worker(command, *, timeout=WORKER_TIMEOUT) -> Observation:
                   flush=True)
         raise RuntimeError("JAB_WORKER_FAILED")
     for observation in Observation:
-        if result.stdout.strip() == observation.value.encode("ascii"):
-            return observation
+        if result.stdout.strip() != observation.value.encode("ascii"):
+            continue
+        if quiet_tws:
+            lines = (result.stderr or b"").splitlines()
+            if (observation not in (Observation.PAPER_UI_AUTHENTICATED,
+                                    Observation.UNKNOWN)
+                    or b"DATA_CLICK_ATTEMPTED" in lines
+                    or b"CLOSE_CLICK_ATTEMPTED" in lines):
+                break
+        elif observation == Observation.PAPER_UI_AUTHENTICATED:
+            break
+        return observation
+    if tws_ready:
+        _tws_ready_attempts(result.stderr)
+        print("TWS_READY_WORKER_DIAG; CODE=JAB_WORKER_PROTOCOL", flush=True)
     raise RuntimeError("JAB_WORKER_PROTOCOL")
 
 

@@ -34,7 +34,9 @@ GATEWAY = 'IB_GATEWAY'
 TWS = 'TWS'
 NAMES = {GATEWAY: 'ibgateway.exe', TWS: 'tws.exe', 'LGE': 'lge.exe'}
 # TEST_ONLY: active worker + окремий READY probe + запас на tick.
-AUTH_TIMEOUT = max(gateway_auth.TIMEOUT, tws_auth.TIMEOUT) + WORKER_TIMEOUT + 60
+AUTH_TIMEOUT = (
+    max(gateway_auth.TIMEOUT, tws_auth.TEST_WORKER_TIMEOUT) + WORKER_TIMEOUT + 60
+)
 
 
 class PersistentBackend(WindowsBackend):
@@ -212,6 +214,27 @@ class PersistentBrokerAdapter:
             )
         return result
 
+    def observe_quiet_tws(self, guard):
+        """Тільки після повного READY для тієї ж ідентичності, без Submit."""
+        if (self.profile != TWS or not self.backend.test_coexistence
+                or not isinstance(self.base, NativeTwsRecoveryAdapter)
+                or self._bound_guard is not guard
+                or self._ready_target != guard.target or self.fence.pending()):
+            raise RuntimeError('QUIET_TWS_READY_REQUIRED')
+        self.backend.refresh_context()
+        self._verify_target(guard)
+        result = self.base.observe(guard, quiet=True)
+        self._verify_target(guard)
+        if self.fence.pending():
+            raise RuntimeError('QUIET_TWS_READY_REQUIRED')
+        if result == Observation.PAPER_UI_AUTHENTICATED:
+            context = self.backend.context
+            if context is None:
+                raise RuntimeError('COEXISTENCE_CONTEXT_REQUIRED')
+            # Запам'ятовуємо лише успішно перевірену групу того самого TWS.
+            self.ready_lge_members = context.lge_members
+        return result
+
     @staticmethod
     def _exit_error_code(exc):
         # Не виводимо довільний текст винятків, шляхів чи UI-даних.
@@ -234,7 +257,7 @@ class PersistentBrokerAdapter:
         value = getattr(exc, 'winerror', None)
         return value if type(value) is int else '-'
 
-    def confirm_ready_exit(self, guard, exc):
+    def confirm_ready_exit(self, guard, exc, *, quiet_tws=False):
         """TEST_ONLY: доказ завершення власного процесу після READY, без I/O дій."""
         code = self._exit_error_code(exc)
         pid = guard.target.pid
@@ -264,10 +287,13 @@ class PersistentBrokerAdapter:
             if len(children) != 1:
                 return denied('OWN_CHILD_REQUIRED')
             owned = children[0]
-            # G07-05B-05D-17 TEST_ONLY: будь-яка відмова пасивного Gateway
-            # worker після READY допускає лише очікування власного handle.
+            # G07-05B-05D-17 / 05G-21-01 TEST_ONLY: пасивний Gateway або
+            # quiet TWS worker після READY допускає очікування власного handle.
             # Зміст діагностики не є доказом завершення процесу.
-            wait_worker = self.profile == GATEWAY and code == 'JAB_WORKER_FAILED'
+            wait_worker = (
+                code == 'JAB_WORKER_FAILED'
+                and (self.profile == GATEWAY or (self.profile == TWS and quiet_tws))
+            )
             if owned.poll() is None and (
                 code == 'WIN32_ACCESS_DENIED' or wait_worker
             ):
@@ -315,6 +341,7 @@ class PersistentBrokerAdapter:
 
     def submit(self, guard, store):
         self._verify_submission(guard)
+        extended_tws = self.profile == TWS and self.backend.test_coexistence
         if self.profile == GATEWAY:
             frame = gateway_auth.make_active_frame(store)
             timeout = gateway_auth.TIMEOUT
@@ -325,7 +352,7 @@ class PersistentBrokerAdapter:
                 )
         else:
             frame = tws_auth.make_frame(store)
-            timeout = tws_auth.TIMEOUT
+            timeout = tws_auth.TEST_WORKER_TIMEOUT if extended_tws else tws_auth.TIMEOUT
 
             def base_command(handle):
                 return tws_auth.worker_command(
@@ -337,6 +364,11 @@ class PersistentBrokerAdapter:
             command_args = base_command(handle)
             if self.backend.test_coexistence:
                 command_args.extend(self.backend.worker_args(guard))
+            if extended_tws:
+                command_args.extend([
+                    tws_auth.TEST_SUBMIT_DEADLINE_FLAG,
+                    str(deadline - tws_auth.TIMEOUT),
+                ])
             return command_args
 
         handed_off = False

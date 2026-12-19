@@ -28,6 +28,7 @@ class Observation(StrEnum):
     MFA = "MFA"  # Лише явне підтвердження інтерфейсом; не таймаут.
     WAIT_API = "WAIT_API"
     CONNECTED = "CONNECTED"
+    PAPER_UI_AUTHENTICATED = "PAPER_UI_AUTHENTICATED"  # TEST_ONLY, не READY
     DISCONNECTED = "DISCONNECTED"
     UNKNOWN = "UNKNOWN"
     CONFLICT = "CONFLICT"
@@ -42,6 +43,7 @@ class AuthState(StrEnum):
     WAIT_AUTH = "WAIT_AUTH"
     WAIT_API = "WAIT_API"
     READY = "READY"
+    PAPER_UI_LAST_READY = "PAPER_UI_LAST_READY"
     WAIT_BROKER = "WAIT_BROKER"
     UNKNOWN = "UNKNOWN"
     BLOCKED = "BLOCKED"
@@ -131,7 +133,7 @@ class AuthMachine:
             self._seen_ready = True
             self._deadline = None
             return Decision(AuthState.READY)
-        if observation == Observation.UNKNOWN:
+        if observation in (Observation.UNKNOWN, Observation.PAPER_UI_AUTHENTICATED):
             return Decision(AuthState.UNKNOWN)
         if observation == Observation.MFA:
             if not self._attempted:

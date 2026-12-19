@@ -13,6 +13,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 from time import monotonic
 
 from guardian import active_auth_executor as gateway_auth
@@ -34,6 +35,7 @@ from guardian.recovery_native_session import (
 from guardian.recovery_permission import RecoveryPermission
 from guardian.single_instance import InstanceLock
 from guardian.tws_recovery_session import is_login_window
+from guardian.tws_auth_diagnostics import error_reason, result_fields
 from guardian.windows_backend import WindowsAPI, WindowsBackend
 from guardian.worker_ipc import wipe
 
@@ -91,8 +93,11 @@ def preflight(profile: str, paths: dict[str, str | None]) -> None:
 @contextmanager
 def native_session(profile: str, paths: dict[str, str | None],
                    store: CredentialStore, permission: RecoveryPermission,
-                   lease: object) -> Iterator[Callable[[], CycleResult]]:
+                   lease: object, *, quiet_tws: bool = False,
+                   ) -> Iterator[Callable[[], CycleResult]]:
     """Викликається тільки в робочому потоці, без persistent RUN intent."""
+    if quiet_tws and profile != TWS:
+        raise ValueError('QUIET_TWS_PROFILE_REQUIRED')
     resolved = checked_paths(profile, paths)
     fence = AuthFence(fence_directory(profile))
     check_fence(fence)
@@ -119,7 +124,18 @@ def native_session(profile: str, paths: dict[str, str | None],
             except BaseException:
                 wipe(frame)
                 raise
-            return gateway_auth.exchange_active(frame, command, deadline)
+            if profile != TWS:
+                return gateway_auth.exchange_active(frame, command, deadline)
+            try:
+                result = gateway_auth.exchange_active(frame, command, deadline)
+            # noinspection PyBroadException
+            except (Exception, KeyboardInterrupt) as exc:
+                print(f'TWS_AUTH_EXCHANGE_DIAG; PROFILE=TWS; CODE={error_reason(exc)}',
+                      flush=True)
+                raise
+            print(f'TWS_AUTH_WORKER_RESULT; PROFILE=TWS; {result_fields(result)}',
+                  flush=True)
+            return result
 
         backend, adapter = build_native_pair(
             profile, resolved, fence, store, permission, lease,
@@ -141,11 +157,16 @@ def native_session(profile: str, paths: dict[str, str | None],
         )
         from guardian.ready_lge_startup import ReadyLgeStartup
 
-        lge_startup = ReadyLgeStartup(adapter) if profile == GATEWAY else None
+        lge_startup = (
+            ReadyLgeStartup(adapter, quiet_tws=quiet_tws)
+            if profile == GATEWAY or quiet_tws else None
+        )
         cycle = RecoveryCycle(
             core, adapter, store, fence=fence, profile=profile,
-            auth_timeout=AUTH_TIMEOUT, test_ready_exit=adapter.confirm_ready_exit,
+            auth_timeout=AUTH_TIMEOUT,
+            test_ready_exit=partial(adapter.confirm_ready_exit, quiet_tws=quiet_tws),
             test_ready_lge=lge_startup,
+            test_ready_tws=adapter.observe_quiet_tws if quiet_tws else None,
         )
         previous = None
 
@@ -166,6 +187,9 @@ def native_session(profile: str, paths: dict[str, str | None],
             return result
 
         print(f'RUN_SESSION_OPEN; PROFILE={profile}; FENCE_PENDING=False', flush=True)
+        if quiet_tws:
+            print('TWS_QUIET_MONITOR; PAPER_UI_LAST_READY=UI_ONLY; '
+                  'BROKER_READY_NOT_RECHECKED', flush=True)
         try:
             yield tick
         finally:
@@ -177,12 +201,16 @@ def native_session(profile: str, paths: dict[str, str | None],
                   flush=True)
 
 
-def make_factory(selected: str) -> RecoveryFactory:
+def make_factory(selected: str, *, quiet_tws: bool = False) -> RecoveryFactory:
+    if quiet_tws and selected != TWS:
+        raise ValueError('QUIET_TWS_PROFILE_REQUIRED')
+
     def factory(profile, paths, store, permission, lease) -> RecoverySession:
         if profile != selected:
             raise ValueError('PAPER_TEST_PROFILE_MISMATCH')
         # noinspection PyTypeChecker
-        return native_session(profile, paths, store, permission, lease)
+        return native_session(profile, paths, store, permission, lease,
+                              quiet_tws=quiet_tws)
 
     return factory
 
@@ -192,7 +220,10 @@ def main(argv=None) -> int:
     parser.add_argument('--profile', required=True, choices=(GATEWAY, TWS))
     parser.add_argument('--confirm-paper', action='store_true', required=True)
     parser.add_argument('--config', type=Path)
+    parser.add_argument('--quiet-tws', action='store_true')
     args = parser.parse_args(argv)
+    if args.quiet_tws and args.profile != TWS:
+        parser.error('--quiet-tws requires --profile TWS')
     try:
         if os.name != 'nt' or getattr(sys, 'frozen', False):
             raise RuntimeError('WINDOWS_PYTHON_REQUIRED')
@@ -210,7 +241,9 @@ def main(argv=None) -> int:
             return run_gui(
                 paths, source, 4002, WindowsBackend, observe,
                 args.config or default_config_path(),
-                test_recovery_factory=make_factory(args.profile),
+                test_recovery_factory=make_factory(
+                    args.profile, quiet_tws=args.quiet_tws,
+                ),
                 native_test_profile=args.profile,
             )
     except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:

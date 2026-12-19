@@ -62,6 +62,7 @@ class RecoveryCycle:
         test_ready_lge: Callable[
             [IdentityGuard, Exception | None], AuthState | None
         ] | None = None,
+        test_ready_tws: Callable[[IdentityGuard], Observation] | None = None,
     ) -> None:
         if profile not in (PROFILE, "TWS"):
             raise ValueError("UNSUPPORTED_RECOVERY_PROFILE")
@@ -73,6 +74,10 @@ class RecoveryCycle:
             raise ValueError("RECOVERY_PROFILE_MISMATCH")
         if profile == "TWS" and fence is None:
             raise ValueError("TWS_FENCE_REQUIRED")
+        if test_ready_tws is not None and (
+            profile != "TWS" or not callable(test_ready_tws)
+        ):
+            raise ValueError("QUIET_TWS_PROFILE_REQUIRED")
         self.profile = profile
         self.core = core
         self.adapter = adapter
@@ -88,6 +93,8 @@ class RecoveryCycle:
         self._ready_guard: IdentityGuard | None = None
         self._test_ready_lge = test_ready_lge
         self._test_lge_wait = False
+        self._test_ready_tws = test_ready_tws
+        self._quiet_guard: IdentityGuard | None = None
 
     def _verify(self, guard: IdentityGuard) -> None:
         target = guard.verify()
@@ -114,6 +121,7 @@ class RecoveryCycle:
             self._retired.add(self.guard.target)
         self.guard = None
         self._ready_guard = None
+        self._quiet_guard = None
         self._test_lge_wait = False
         self.machine = AuthMachine(auth_timeout=self.auth_timeout)
 
@@ -146,10 +154,16 @@ class RecoveryCycle:
                 status = self._test_ready_lge(guard, None)
                 if status == AuthState.UNKNOWN:
                     return CycleResult(State.RUNNING, AuthState.UNKNOWN)
-                if status != AuthState.READY:
+                # TEST_ONLY: quiet TWS не може повернути broker READY
+                # лише на підставі Paper UI після переходу LGE.
+                expected = (
+                    AuthState.PAPER_UI_LAST_READY if self._quiet_guard is guard
+                    else AuthState.READY
+                )
+                if status != expected:
                     return self._operator()
                 self._test_lge_wait = False
-                return CycleResult(State.RUNNING, AuthState.READY)
+                return CycleResult(State.RUNNING, expected)
             # Не дозволити core.tick запустити новий процес після
             # невизначеної авторизації попереднього процесу.
             if self._pending:
@@ -184,15 +198,26 @@ class RecoveryCycle:
             guard = self.guard
             if guard.target.pid != pid:
                 return self._operator(process)
+            quiet_observer = (
+                self._test_ready_tws if self._quiet_guard is guard else None
+            )
             try:
                 self._verify(guard)
-                observation = self.adapter.observe(guard)
+                if quiet_observer is not None:
+                    if self._pending or self.fence is None or self.fence.pending():
+                        return self._operator(process)
+                    observation = quiet_observer(guard)
+                else:
+                    observation = self.adapter.observe(guard)
                 self._verify(guard)
                 if self.core.intents[self.profile] != Intent.RUN:
                     if self._pending:
                         self._blocked = True
                     return CycleResult(process, AuthState.STOP)
-                allowed = authorize_submission and self.adapter.launched_here(guard)
+                allowed = (
+                    quiet_observer is None and authorize_submission
+                    and self.adapter.launched_here(guard)
+                )
             except (OSError, RuntimeError) as exc:
                 # TEST_ONLY: тільки після READY,CLEAR — пасивне очікування LGE.
                 if (self._test_ready_lge is not None
@@ -212,6 +237,15 @@ class RecoveryCycle:
                     self._retire()
                     return CycleResult(None, AuthState.STARTING)
                 raise
+            if quiet_observer is not None:
+                # Жодна тиха відповідь не проходить через state machine Submit.
+                if self.fence is None or self.fence.pending():
+                    return self._operator(process)
+                if observation == Observation.PAPER_UI_AUTHENTICATED:
+                    return CycleResult(process, AuthState.PAPER_UI_LAST_READY)
+                if observation == Observation.UNKNOWN:
+                    return CycleResult(process, AuthState.UNKNOWN)
+                return self._operator(process)
             decision = self.machine.step(
                 observation,
                 now=self.core.clock(),
@@ -226,6 +260,8 @@ class RecoveryCycle:
                     self.fence.resolve_ready()
                 self._pending = False
                 self._ready_guard = guard if allowed else None
+                if self._test_ready_tws is not None:
+                    self._quiet_guard = guard
             if not decision.submit_once:
                 return CycleResult(process, decision.state)
             self._pending = True
