@@ -76,7 +76,14 @@ class BrokerCoexistence:
         """Не відкидаємо сторонні записи за шляхом або session ID."""
         brokers, lge = [], []
         seen = set()
-        for entry in self._backend.snapshot():
+        try:
+            entries = self._backend.snapshot()
+        except PermissionError as exc:
+            # G54 TEST_ONLY: позначаємо тільки збій читання списку процесів.
+            if getattr(exc, 'winerror', None) == 31:
+                vars(exc)['_inventory_context'] = id(self)
+            raise
+        for entry in entries:
             if (entry.pid <= 0 or entry.pid in seen
                     or entry.session_id != self._backend.session_id):
                 raise RuntimeError('COEXISTENCE_INVENTORY_INVALID')

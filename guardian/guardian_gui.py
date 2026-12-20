@@ -466,6 +466,22 @@ class GuardianWindow(QMainWindow):
         names = tuple(self.profiles)
         return names[row] if 0 <= row < len(names) else None
 
+    def broker_run_block(self, name):
+        """G69 TEST_ONLY. STOP іншого профілю не гарантує виходу процесу."""
+        if self.native_test_profile is None or name not in BROKERS:
+            return ''
+        other = 'TWS' if name == 'IB_GATEWAY' else 'IB_GATEWAY'
+        rows = [row[1:3] for row in self.results or [] if row[0] == other]
+        uk = self.language.currentData() == 'uk'
+        if (self.session.intents[other] == Intent.RUN
+                or any(state == 'PRESENT' for state, _ in rows)):
+            return (f'RUN заблоковано. Спочатку зупини й закрий {other}.'
+                    if uk else f'RUN blocked. Stop and close {other} first.')
+        if self.error_type or rows != [('ABSENT', None)]:
+            return (f'RUN заблоковано. Перевір стан {other}.'
+                    if uk else f'RUN blocked. Check {other} status.')
+        return ''
+
     def update_controls(self):
         name = self.selected_profile()
         strings = TEXT[self.language.currentData()]
@@ -481,8 +497,14 @@ class GuardianWindow(QMainWindow):
             and bool(self.profiles.get(name))
         )
         broker = self.recovery is None or name in BROKERS
+        reason = self.broker_run_block(name) if idle and selected_allowed else ''
+        self.run_button.setToolTip(reason)
+        if reason:
+            self.selected_profile_label.setText(
+                f'{self.selected_profile_label.text()}   |   {reason}'
+            )
         self.run_button.setEnabled(
-            idle and selected_allowed and broker and stopped
+            idle and selected_allowed and broker and stopped and not reason
             and bool(self.profiles.get(name))
         )
         self.stop_button.setEnabled(not self.exiting and name is not None)
@@ -502,9 +524,14 @@ class GuardianWindow(QMainWindow):
                 or self.exiting or self.recovery is not None
                 and not self.recovery.can_run):
             return
-        dialog = CredentialsDialog(
-            self, name, self.session, TEXT[self.language.currentData()],
-        )
+        language = self.language.currentData()
+        if self.native_test_profile is None:
+            dialog = CredentialsDialog(self, name, self.session, TEXT[language])
+        else:
+            # G07-05B-05G-62: тільки явно запущений Paper TEST_ONLY.
+            from guardian.credentials_preview_test_only import PaperCredentialsDialog
+
+            dialog = PaperCredentialsDialog(self, name, self.session, language)
         try:
             dialog.exec()
         finally:
@@ -515,6 +542,9 @@ class GuardianWindow(QMainWindow):
     def request_run(self):
         if self.exiting or (self.native_test_profile is not None
                             and self.selected_profile() != self.native_test_profile):
+            return
+        if self.broker_run_block(self.selected_profile()):
+            self.update_controls()
             return
         try:
             if self.recovery is None:

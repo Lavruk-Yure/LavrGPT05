@@ -435,11 +435,32 @@ def worker(args, *, diagnostic=None):
     return await_authenticated_ui(
         bridge, args.pid, identity, diagnostic=diagnostic,
         retry_scan_error=getattr(args, 'test_coexistence', None) is not None,
+        settle_windows=getattr(args, 'test_coexistence', None) is not None,
     )
 
 
+def _settle_post_submit_windows(pid, identity, deadline):
+    """G07-05B-05G-50 TEST_ONLY: після кількох вікон чекаємо одного сталого HWND."""
+    limit = min(deadline, time.monotonic() + 3.0)
+    previous = None
+    for _ in range(6):
+        if time.monotonic() + 0.5 >= limit:
+            break
+        time.sleep(0.5)
+        if time.monotonic() >= limit:
+            break
+        identity()
+        windows = target_windows(pid)
+        if time.monotonic() >= limit or not 1 <= len(windows) <= 8:
+            break
+        if len(windows) == 1 and windows == previous:
+            return windows
+        previous = windows if len(windows) == 1 else None
+    raise RuntimeError("OPERATOR_REQUIRED_WINDOW_CHANGE")
+
+
 def await_authenticated_ui(bridge, pid, identity, *, diagnostic=None,
-                           retry_scan_error=False):
+                           retry_scan_error=False, settle_windows=False):
     """TEST_ONLY: один повтор читання JAB після успішного Submit.
 
     Повтор не виконує input або click. Deadline батьківського job незмінний.
@@ -451,6 +472,10 @@ def await_authenticated_ui(bridge, pid, identity, *, diagnostic=None,
             diagnostic.mark(Stage.POST_SUBMIT_WINDOWS)
         identity()
         windows = target_windows(pid)
+        if settle_windows and 2 <= len(windows) <= 8:
+            # Лише один перехід за всю фазу, навіть після повтору читання JAB.
+            settle_windows = False
+            windows = _settle_post_submit_windows(pid, identity, deadline)
         if len(windows) != 1:
             raise RuntimeError("OPERATOR_REQUIRED_WINDOW_CHANGE")
         if diagnostic is not None:
@@ -471,7 +496,11 @@ def await_authenticated_ui(bridge, pid, identity, *, diagnostic=None,
                 ):
                     raise
                 scan_retried = True
+                if diagnostic is not None:
+                    diagnostic.post_submit_retry(exc.args[0])
             else:
+                if diagnostic is not None:
+                    diagnostic.post_submit_snapshot(markers, len(refs))
                 if authenticated(markers) and len(refs) == 1:
                     if diagnostic is not None:
                         diagnostic.mark(Stage.POST_SUBMIT_VERIFY)

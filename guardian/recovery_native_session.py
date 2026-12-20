@@ -279,6 +279,7 @@ class PersistentBrokerAdapter:
                 or self._ready_target != guard.target
                 or guard.owner_pid != os.getpid() or self.fence.pending()):
             return denied('READY_OWNERSHIP_REQUIRED')
+        phase = 'FENCE'
         try:
             self._check_fence()
             children = [child for child in self.backend.children
@@ -294,6 +295,7 @@ class PersistentBrokerAdapter:
                 code == 'JAB_WORKER_FAILED'
                 and (self.profile == GATEWAY or (self.profile == TWS and quiet_tws))
             )
+            phase = 'CHILD_POLL'
             if owned.poll() is None and (
                 code == 'WIN32_ACCESS_DENIED' or wait_worker
             ):
@@ -304,23 +306,55 @@ class PersistentBrokerAdapter:
                 # TerminateProcess може ще завершуватися. Чекаємо лише
                 # на збережений handle власного Popen, максимум одну секунду.
                 try:
+                    phase = 'CHILD_WAIT'
                     owned.wait(timeout=1.0)
                 except subprocess.TimeoutExpired:
                     return denied('CHILD_STILL_RUNNING')
+            phase = 'CHILD_EXIT'
             if type(owned.poll()) is not int:
                 return denied('CHILD_EXIT_UNCONFIRMED')
             # Потрібен повний актуальний inventory: жодного брокера,
             # та сама група LGE, той самий owner. Не ігноруємо access denied.
-            self.backend.verify_context()
-            if (guard.api.read(guard.owner_pid) != guard.owner
-                    or type(owned.poll()) is not int or self.fence.pending()):
-                return denied('OWNER_CHILD_OR_FENCE_CHANGED')
-            self.backend.verify_context()
+            context = self.backend.context
+            for attempt in range(2):
+                try:
+                    phase = 'CONTEXT_BEFORE'
+                    self.backend.verify_context()
+                    phase = 'OWNER'
+                    if guard.api.read(guard.owner_pid) != guard.owner:
+                        return denied('OWNER_CHILD_OR_FENCE_CHANGED')
+                    phase = 'CHILD_RECHECK'
+                    if type(owned.poll()) is not int or self.fence.pending():
+                        return denied('OWNER_CHILD_OR_FENCE_CHANGED')
+                    phase = 'CONTEXT_AFTER'
+                    self.backend.verify_context()
+                    break
+                except PermissionError as error:
+                    # G54: повторюємо весь доказ після збою snapshot рівно раз.
+                    if (attempt or self.profile != TWS or not quiet_tws
+                            or phase not in ('CONTEXT_BEFORE', 'CONTEXT_AFTER')
+                            or self._winerror(error) != 31 or context is None
+                            or vars(error).get('_inventory_context') != id(context)):
+                        raise
+                    print(f'READY_EXIT_RECHECK; PROFILE=TWS; PID={pid}; '
+                          f'PHASE={phase}; WINERROR=31; NO_ACTIVE_ACTION',
+                          flush=True)
+                    phase = 'RECHECK_GUARD'
+                    self._check_fence()
+                    if (self.backend.context is not context
+                            or self._bound_guard is not guard
+                            or self._ready_target != guard.target
+                            or guard.owner_pid != os.getpid()
+                            or guard.api.read(guard.owner_pid) != guard.owner
+                            or type(owned.poll()) is not int or self.fence.pending()):
+                        return denied('OWNER_CHILD_OR_FENCE_CHANGED')
         except (OSError, RuntimeError) as probe_exc:
             probe_code = self._exit_error_code(probe_exc) or type(probe_exc).__name__
             print(f'READY_EXIT_CHECK_FAILED; PROFILE={self.profile}; PID={pid}; '
                   f'CODE={probe_code}; WINERROR={self._winerror(probe_exc)}',
                   flush=True)
+            print(f'READY_EXIT_DIAG; PROFILE={self.profile}; PID={pid}; '
+                  f'PHASE={phase}; {diagnostic_fields(probe_exc)}', flush=True)
             return denied('EXIT_PROOF_FAILED')
         print(f'READY_EXIT_CONFIRMED; PROFILE={self.profile}; OLD_PID={pid}; '
               'FENCE_PENDING=False; NO_ACTION_THIS_TICK', flush=True)

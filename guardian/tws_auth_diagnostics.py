@@ -1,7 +1,8 @@
 """G07-05B-05G-06 TEST_ONLY: фіксовані коди відмови TWS worker.
 
 Лише exit code приватного JobWorker і allowlist; без stdout worker,
-довільного тексту, UI-даних, паролів, файлів або зміни дозволів.
+довільного тексту, секретів, файлів або зміни дозволів.
+G07-05B-05G-42: лише прапорці дозволених маркерів і категорія кількості DATA.
 """
 
 from enum import IntEnum
@@ -57,6 +58,20 @@ _BASE = 1000
 _STRIDE = 100
 _REASON_IDS = {reason: index for index, reason in enumerate(_REASONS, 1)}
 
+# Окремий діапазон, не змінюємо індекси попередніх кодів.
+_MARKER_FIELDS = (
+    ('simulated trading', 'SIMULATED_TRADING'),
+    ('mosaic', 'MOSAIC'),
+    ('new window', 'NEW_WINDOW'),
+    ('paper log in', 'PAPER_LOG_IN'),
+)
+_DATA_COUNTS = ('0', '1', '2_PLUS')
+_SCAN_RETRIES = ('NONE', 'JAB_ROOT_TIMEOUT', 'CHILD_UNAVAILABLE')
+_NO_SCAN = 2**len(_MARKER_FIELDS) * len(_DATA_COUNTS)
+_SNAPSHOT_COUNT = _NO_SCAN + 1
+_DETAIL_BASE = 3000
+_DETAIL_LIMIT = _DETAIL_BASE + _SNAPSHOT_COUNT * len(_SCAN_RETRIES)
+
 
 def error_reason(exc):
     """Відомий код або загальна категорія; не повертаємо текст винятку."""
@@ -80,12 +95,44 @@ def error_reason(exc):
 class WorkerDiagnostic:
     def __init__(self):
         self.stage = Stage.SETUP
+        self._snapshot = _NO_SCAN
+        self._retry = 0
 
     def mark(self, stage: Stage):
         self.stage = stage
 
+    def post_submit_snapshot(self, markers, data_count):
+        """Тільки завершений scan: allowlist ознак і 0 / 1 / 2+ refs."""
+        mask = sum(1 << index for index, (marker, _) in enumerate(_MARKER_FIELDS)
+                   if marker in markers)
+        self._snapshot = mask * len(_DATA_COUNTS) + min(data_count, 2)
+
+    def post_submit_retry(self, code):
+        self._retry = _SCAN_RETRIES.index(code)
+
     def failure(self, exc):
-        return _BASE + self.stage * _STRIDE + _REASON_IDS[error_reason(exc)]
+        reason = error_reason(exc)
+        if (self.stage == Stage.POST_SUBMIT_WAIT
+                and reason == 'AUTHENTICATED_UI_TIMEOUT'):
+            return _DETAIL_BASE + self._retry * _SNAPSHOT_COUNT + self._snapshot
+        return _BASE + self.stage * _STRIDE + _REASON_IDS[reason]
+
+
+def _timeout_fields(result):
+    retry, snapshot = divmod(result - _DETAIL_BASE, _SNAPSHOT_COUNT)
+    fields = [
+        'STAGE=POST_SUBMIT_WAIT', 'CODE=AUTHENTICATED_UI_TIMEOUT',
+        f'RETURN_CODE={result}', f'SCAN_RETRY={_SCAN_RETRIES[retry]}',
+    ]
+    if snapshot == _NO_SCAN:
+        fields.append('LAST_COMPLETE_SCAN=NONE')
+    else:
+        mask, count = divmod(snapshot, len(_DATA_COUNTS))
+        fields.append('LAST_COMPLETE_SCAN=PRESENT')
+        for index, (_, name) in enumerate(_MARKER_FIELDS):
+            fields.append(f'{name}={"YES" if mask & (1 << index) else "NO"}')
+        fields.append(f'DATA_REFS={_DATA_COUNTS[count]}')
+    return '; '.join(fields)
 
 
 def result_fields(result):
@@ -94,6 +141,8 @@ def result_fields(result):
         return 'STAGE=UNKNOWN; CODE=INVALID_RESULT; RETURN_CODE=-'
     if result == 0:
         return 'STAGE=COMPLETE; CODE=SUCCESS; RETURN_CODE=0'
+    if _DETAIL_BASE <= result < _DETAIL_LIMIT:
+        return _timeout_fields(result)
     stage, reason = divmod(result - _BASE, _STRIDE)
     if (Stage.SETUP <= stage <= Stage.POST_SUBMIT_WAIT
             and 1 <= reason <= len(_REASONS)):
