@@ -224,6 +224,63 @@ def prepare_launch(controller, before_launch):
     return not controller.cancel.is_set()
 
 
+def make_controller(path, broker, port, *, previous=None, dispatch_guard=None):
+    """Fresh process inventory per launch. Keep the original broker and STOP."""
+    def launch(command, *, cwd, shell):
+        if list(command) != [path] or shell or not permission():
+            raise RuntimeError('LAUNCH_DENIED')
+        if dispatch_guard is not None and dispatch_guard() is not True:
+            raise RuntimeError('LAUNCH_DENIED')
+        if monitor.inventory_pids() or controller.cancel.is_set():
+            raise RuntimeError('LAUNCH_DENIED')
+        return subprocess.Popen(
+            command, cwd=cwd, shell=False,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+
+    backend = WindowsBackend(
+        [path, broker, r'C:\Jts\tws.exe', r'C:\Jts\ibgateway.exe'],
+        launch_paths=[path], launcher=launch,
+    )
+    monitor = LgeMonitor(path, backend=backend)
+    if previous is None:
+        permission = PaperPermit(monitor, broker, port)
+    else:
+        permission = previous.permit
+        if (dispatch_guard is None or permission.guard is None
+                or permission.path != broker or permission.port != port
+                or previous.monitor.path != path
+                or backend.session_id != previous.monitor.backend.session_id):
+            raise RuntimeError('LGE_CONTEXT_LOST')
+    controller = ControlledLaunch(monitor, permission, LoginProbe())
+    if previous is not None:
+        controller.cancel = previous.cancel
+    return controller
+
+
+def drive(controller, on_login):
+    """Complete one launch under the caller's instance lock."""
+    previous = None
+    started = time.monotonic()
+    try:
+        while True:
+            state = controller.tick()
+            detail = controller.diagnostic()
+            if (state, detail) != previous:
+                elapsed = time.monotonic() - started
+                print(f'TEST_ONLY {state} NO_SUBMIT T={elapsed:.2f} '
+                      f'{detail}', flush=True)
+                previous = (state, detail)
+            if state not in (LaunchState.WAIT_GROUP, LaunchState.WAIT_LOGIN):
+                if state == LaunchState.LOGIN_REQUIRED:
+                    return 0 if on_login is None else on_login(controller)
+                return 2
+            time.sleep(0.3)
+    except KeyboardInterrupt:
+        controller.stop()
+        raise
+
+
 def run(args, *, on_login=None, before_launch=None):
     if os.name != 'nt' or not args.confirm_paper_ready or not args.launch_test_only:
         raise RuntimeError('EXPLICIT_PERMISSION_REQUIRED')
@@ -237,46 +294,12 @@ def run(args, *, on_login=None, before_launch=None):
         raise RuntimeError('LGE_EXE_REQUIRED')
     root = Path(os.environ['LOCALAPPDATA']) / 'LGEGuardian'
 
-    def launch(command, *, cwd, shell):
-        if list(command) != [path] or shell or not permission():
-            raise RuntimeError('LAUNCH_DENIED')
-        if monitor.inventory_pids() or controller.cancel.is_set():
-            raise RuntimeError('LAUNCH_DENIED')
-        return subprocess.Popen(
-            command, cwd=cwd, shell=False,
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
-        )
-
     with InstanceLock(root / 'H04_TEST_ONLY.lock'):
-        backend = WindowsBackend(
-            [path, broker, r'C:\Jts\tws.exe', r'C:\Jts\ibgateway.exe'],
-            launch_paths=[path], launcher=launch,
-        )
-        monitor = LgeMonitor(path, backend=backend)
-        permission = PaperPermit(monitor, broker, args.port)
-        controller = ControlledLaunch(monitor, permission, LoginProbe())
+        controller = make_controller(path, broker, args.port)
         if not prepare_launch(controller, before_launch):
             print('TEST_ONLY PREFLIGHT_BLOCKED NO_LAUNCH NO_SUBMIT', flush=True)
             return 2
-        previous = None
-        started = time.monotonic()
-        try:
-            while True:
-                state = controller.tick()
-                detail = controller.diagnostic()
-                if (state, detail) != previous:
-                    elapsed = time.monotonic() - started
-                    print(f'TEST_ONLY {state} NO_SUBMIT T={elapsed:.2f} '
-                          f'{detail}', flush=True)
-                    previous = (state, detail)
-                if state not in (LaunchState.WAIT_GROUP, LaunchState.WAIT_LOGIN):
-                    if state == LaunchState.LOGIN_REQUIRED:
-                        return 0 if on_login is None else on_login(controller)
-                    return 2
-                time.sleep(0.3)
-        except KeyboardInterrupt:
-            controller.stop()
-            raise
+        return drive(controller, on_login)
 
 
 def main():
