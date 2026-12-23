@@ -50,13 +50,15 @@ class LoginSession:
         self.check()
         if self.ui.signature() != self.form:
             raise RuntimeError('LGE_FORM_CHANGED')
+        self.check()
         return self.form
 
     def set_password(self, form, store, fence):
         if self.input_started or self.signature() != form:
             raise RuntimeError('LGE_INPUT_DENIED')
-        self.input_started = True
         print('TEST_ONLY INPUT_STARTED FENCE_PENDING', flush=True)
+        self.check()
+        self.input_started = True
         self.ui.set_password(form, store, fence)
         print('TEST_ONLY INPUT_COMPLETED', flush=True)
 

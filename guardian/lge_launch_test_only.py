@@ -229,9 +229,12 @@ def make_controller(path, broker, port, *, previous=None, dispatch_guard=None):
     def launch(command, *, cwd, shell):
         if list(command) != [path] or shell or not permission():
             raise RuntimeError('LAUNCH_DENIED')
-        if dispatch_guard is not None and dispatch_guard() is not True:
-            raise RuntimeError('LAUNCH_DENIED')
         if monitor.inventory_pids() or controller.cancel.is_set():
+            raise RuntimeError('LAUNCH_DENIED')
+        if dispatch_guard is not None:
+            if dispatch_guard() is not True or monitor.inventory_pids():
+                raise RuntimeError('LAUNCH_DENIED')
+        if controller.cancel.is_set():
             raise RuntimeError('LAUNCH_DENIED')
         return subprocess.Popen(
             command, cwd=cwd, shell=False,

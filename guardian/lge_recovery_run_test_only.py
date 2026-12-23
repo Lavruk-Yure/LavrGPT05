@@ -1,4 +1,4 @@
-"""guardian.lge_recovery_run_test_only, G07-05B-05H-06-05-02.
+"""guardian.lge_recovery_run_test_only, G07-05B-05H-06-05-04.
 
 Run under the login owner's instance lock and AuthFence. Feed every passive
 observation to a single monotonic timer. Each dispatch gets a fresh H04
@@ -11,6 +11,7 @@ until STOP. Never start a broker, place orders or terminate a process.
 from pathlib import Path
 
 from guardian import lge_launch_test_only as launch
+from guardian.lge_monitor_test_only import State
 from guardian.lge_passive_session_test_only import PassiveSession, SessionState
 from guardian.lge_recovery_timer_test_only import (
     DELAYS, WINDOW_SECONDS, RecoveryTimer, TimerState,
@@ -21,8 +22,8 @@ def prepare_recovery(previous, watcher, store, fence, *, timer=None):
     """Revalidate loss for both the single and the repeated recovery modes."""
     path = previous.monitor.path
     permit = previous.permit
-    # Keep only the old process handle in the dispatch closure. Retaining the
-    # entire previous controller would chain all earlier groups in a long RUN.
+    # Keep the old watcher and process, but avoid retaining previous controllers
+    # through their launch closures across successive recoveries.
     process = previous.process
     cancel = previous.cancel
 
@@ -33,11 +34,21 @@ def prepare_recovery(previous, watcher, store, fence, *, timer=None):
             and Path(path).is_file() and Path(path).with_name('LGE.conf').is_file()
         )
 
+    pending_watcher = watcher
+
     def dispatch():
-        if not allowed() or cancel.is_set():
+        nonlocal pending_watcher
+        loss_watcher, pending_watcher = pending_watcher, None
+        if loss_watcher is None:
+            return False
+        # Revalidate the original loss after the new controller's preparation.
+        # A fresh controller alone cannot prove continuous absence.
+        if (not allowed()
+                or loss_watcher.tick().state != SessionState.RECOVERY_REQUIRED
+                or not broker_ready(permit) or not allowed()):
             return False
         if timer is not None:
-            # H04 has checked the fresh inventory, broker and launch command.
+            # H04 has already confirmed absence in the fresh inventory.
             result = timer.tick(SessionState.RECOVERY_REQUIRED, claim=True)
             if result.state != TimerState.CLAIMED:
                 return False
@@ -65,6 +76,16 @@ def broker_ready(permit):
         return False
 
 
+def inventory_block(status, watcher):
+    """Latch conflicts proving foreign ownership or contradicting verified loss."""
+    obs = status.observation
+    if obs is None or obs.state != State.CONFLICT:
+        return False
+    return watcher.confirmed_loss or obs.reason in {
+        'LGE_CONFLICT', 'FOREIGN_USER', 'FOREIGN_SESSION', 'TARGET_PATH_MISMATCH',
+    }
+
+
 def wait_for_loss(controller, watcher, timer):
     """Return a due attempt, STOP or a permanent block. Poll through backoff."""
     previous = None
@@ -75,15 +96,21 @@ def wait_for_loss(controller, watcher, timer):
         if watcher.operator_reason or watcher.blocked_reason:
             print(status.diagnostic(), flush=True)
             return None
+        if inventory_block(status, watcher):
+            watcher.blocked_reason = 'INVENTORY_CONFLICT'
+            print(status.diagnostic(), flush=True)
+            return None
         ready = broker_ready(controller.permit)
         if controller.cancel.is_set():
             return TimerState.STOPPED
         if not ready:
+            watcher.blocked_reason = 'BROKER_UNVERIFIED'
             print('TEST_ONLY RECOVERY_BLOCKED BROKER_UNVERIFIED NO_RETRY', flush=True)
             return None
 
         timing = timer.tick(status.state)
         if timing.state == TimerState.RECOVERY_LIMIT_REACHED:
+            watcher.blocked_reason = 'RECOVERY_LIMIT_REACHED'
             print('TEST_ONLY RECOVERY_LIMIT_REACHED NO_RETRY', flush=True)
             return timing.state
         if status != previous:
@@ -99,6 +126,12 @@ def wait_for_loss(controller, watcher, timer):
         controller.cancel.wait(1.0)
 
 
+def stopped_run():
+    """Report a cooperative STOP in the repeated recovery path."""
+    print('TEST_ONLY STOPPED NO_KILL NO_RETRY', flush=True)
+    return 0
+
+
 def run_repeated(controller, store, fence, authenticate):
     """Iterate verified groups without nesting launch or monitoring loops."""
     timer = RecoveryTimer(clock=controller.monitor.clock)
@@ -111,8 +144,7 @@ def run_repeated(controller, store, fence, authenticate):
     while True:
         decision = wait_for_loss(controller, watcher, timer)
         if controller.cancel.is_set() or decision == TimerState.STOPPED:
-            print('TEST_ONLY STOPPED NO_KILL NO_RELAUNCH', flush=True)
-            return 0
+            return stopped_run()
         if decision != TimerState.DUE:
             store.clear()
             print('TEST_ONLY PASSWORD_CLEARED SESSION_BLOCKED', flush=True)
@@ -121,11 +153,23 @@ def run_repeated(controller, store, fence, authenticate):
         next_controller = prepare_recovery(
             controller, watcher, store, fence, timer=timer,
         )
+        if controller.cancel.is_set():
+            return stopped_run()
         if next_controller is None:
             return 2
-        if launch.drive(next_controller, on_login=None) != 0:
+        result = launch.drive(next_controller, on_login=None)
+        if controller.cancel.is_set():
+            return stopped_run()
+        if result != 0:
             return 2
-        authenticate(next_controller)
+        try:
+            authenticate(next_controller)
+        except RuntimeError as exc:
+            if controller.cancel.is_set() and str(exc) == 'LGE_CONTEXT_LOST':
+                return stopped_run()
+            raise
+        if controller.cancel.is_set():
+            return stopped_run()
         controller = next_controller
         timer.authenticated()
         watcher = PassiveSession(controller, fence)
