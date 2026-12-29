@@ -14,7 +14,9 @@ PATH = r'c:\test\lge.exe'
 TWS = r'c:\test\tws.exe'
 
 
-class LaunchTests(unittest.TestCase):
+class LaunchFixture(unittest.TestCase):
+    """Shared synthetic launch environment for H04 and inventory tests."""
+
     def setUp(self):
         self.now = 0
         self.parent = NativeIdentity(101, PATH, 1, 100, b'user')
@@ -59,6 +61,8 @@ class LaunchTests(unittest.TestCase):
         self.check(LaunchState.WAIT_GROUP)
         self.rows = [self.parent, self.child]
 
+
+class LaunchTests(LaunchFixture):
     def test_one_launch(self):
         self.start()
         self.check(LaunchState.WAIT_LOGIN)

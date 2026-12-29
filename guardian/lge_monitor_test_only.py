@@ -99,8 +99,9 @@ class LgeMonitor:
         elif pids:
             guard = IdentityGuard(self.api, 'LGE', self.path, next(iter(pids)))
             members = (guard.verify(),)
-        if ({m.pid for m in members} != pids or self.inventory_pids() != pids
-                or any(m.session_id != self.backend.session_id for m in members)):
+        if any(m.session_id != self.backend.session_id for m in members):
+            raise ValueError('FOREIGN_SESSION')
+        if {m.pid for m in members} != pids or self.inventory_pids() != pids:
             raise OSError('UNSTABLE_INVENTORY')
         if guard is not None:
             guard.verify()

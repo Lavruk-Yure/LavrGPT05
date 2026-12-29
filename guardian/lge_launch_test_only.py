@@ -105,6 +105,14 @@ class ControlledLaunch:
                     return self._set(LaunchState.GROUP_TIMEOUT)
                 if result.state == State.ABSENT:
                     return self.state
+                # A child can appear between the two H03 inventory reads.
+                # Keep the original deadline and require a fresh verified pair.
+                if (result.state == State.UNKNOWN
+                        and result.reason == 'UNSTABLE_INVENTORY'
+                        and not result.members and not result.replacement
+                        and self.guard is None):
+                    self.stage = 'GROUP_RESAMPLE'
+                    return self._set(LaunchState.WAIT_GROUP)
                 self.stage = 'GROUP_OBSERVATION'
                 if (result.state not in (State.STARTING, State.PROCESS_READY)
                         or result.members[0][0] != self.process.pid):
